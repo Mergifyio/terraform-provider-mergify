@@ -36,8 +36,8 @@ func TestClientNamesAPIVersion(t *testing.T) {
 	if _, err := client.GetDefaultProducts(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if version := <-got; version != "2026-11-20" {
-		t.Errorf("Mergify-Version: got %q, want %q", version, "2026-11-20")
+	if version := <-got; version != "2026-11-20.0" {
+		t.Errorf("Mergify-Version: got %q, want %q", version, "2026-11-20.0")
 	}
 }
 
@@ -71,18 +71,26 @@ func TestClientNamesTheWayOutOfAVersionRefusal(t *testing.T) {
 	}{
 		{
 			name:   "retired",
-			served: []string{"2099-06-01", "2099-01-01"},
-			want:   fmt.Sprintf(refusal, "2099-01-01, 2099-06-01", "Upgrade terraform-provider-mergify: "+upgradeSteps),
+			served: []string{"2099-06-01.0", "2099-01-01.10", "2099-01-01.9"},
+			want:   fmt.Sprintf(refusal, "2099-01-01.9, 2099-01-01.10, 2099-06-01.0", "Upgrade terraform-provider-mergify: "+upgradeSteps),
 		},
 		{
-			name:   "retired, an older one kept",
-			served: []string{"2000-01-01", "2099-01-01", "not a date"},
-			want:   fmt.Sprintf(refusal, "2000-01-01, 2099-01-01", "Upgrade terraform-provider-mergify: "+upgradeSteps),
+			name:   "an older and a newer one",
+			served: []string{"2000-01-01.0", "2099-01-01.0", "2099-03-01.", "2099-04-01.+1", "2099-05-01.01", "not a date"},
+			want: fmt.Sprintf(refusal, "2000-01-01.0, 2099-01-01.0",
+				"Upgrade Mergify, or upgrade terraform-provider-mergify: "+upgradeSteps),
+		},
+		{
+			name:   "an older point of the pinned date",
+			served: []string{pinnedVersion.date, "2000-01-01.0"},
+			want: fmt.Sprintf(refusal, "2000-01-01.0, "+pinnedVersion.date,
+				"Upgrade Mergify to a release that serves "+apiVersion+", or use an older release of terraform-provider-mergify: "+
+					"lower the version of Mergifyio/mergify in required_providers, then run `terraform init -upgrade`."),
 		},
 		{
 			name:   "older server",
-			served: []string{"2000-01-01"},
-			want: fmt.Sprintf(refusal, "2000-01-01",
+			served: []string{"2000-01-01.0"},
+			want: fmt.Sprintf(refusal, "2000-01-01.0",
 				"Upgrade Mergify to a release that serves "+apiVersion+", or use an older release of terraform-provider-mergify: "+
 					"lower the version of Mergifyio/mergify in required_providers, then run `terraform init -upgrade`."),
 		},

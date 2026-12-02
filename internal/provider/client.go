@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,8 +19,19 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
-// The Mergify API version this provider release is built against.
-const apiVersion = "2026-11-20"
+// The full Mergify API version this provider release is built against,
+// `YYYY-MM-DD.N`: a server serving only an older point of that date refuses
+// it, rather than answering 404 on the additions it calls.
+const apiVersion = "2026-11-20.0"
+
+// pinnedVersion is apiVersion, read.
+var pinnedVersion = func() fullVersion {
+	version, ok := parseFullVersion(apiVersion)
+	if !ok || version.point < 0 {
+		panic("apiVersion is not a full version, YYYY-MM-DD.N: " + apiVersion)
+	}
+	return version
+}()
 
 type Client struct {
 	endpoint  string
@@ -100,29 +113,68 @@ func isDate(value string) bool {
 	return err == nil
 }
 
+// fullVersion is an API version as a Mergify server names it, `YYYY-MM-DD.N`,
+// or the date alone from a server older than points, whose point is -1 so
+// that it comes before every point of that date.
+type fullVersion struct {
+	date  string
+	point int64
+}
+
+func parseFullVersion(value string) (fullVersion, bool) {
+	date, point, found := strings.Cut(value, ".")
+	if !isDate(date) {
+		return fullVersion{}, false
+	}
+	if !found {
+		return fullVersion{date: date, point: -1}, true
+	}
+	n, err := strconv.ParseUint(point, 10, 31)
+	if err != nil || (len(point) > 1 && point[0] == '0') {
+		return fullVersion{}, false
+	}
+	return fullVersion{date: date, point: int64(n)}, true
+}
+
+// compare orders versions by date, then point.
+func (v fullVersion) compare(other fullVersion) int {
+	return cmp.Or(strings.Compare(v.date, other.date), cmp.Compare(v.point, other.point))
+}
+
+func (v fullVersion) String() string {
+	if v.point < 0 {
+		return v.date
+	}
+	return v.date + "." + strconv.FormatInt(v.point, 10)
+}
+
 // versionRefusalError is a Mergify server refusing the API version this
 // release calls, which it does to every request.
 type versionRefusalError struct {
 	err *APIError
 	// The versions the server serves, oldest first.
-	served []string
+	served []fullVersion
 }
 
 func (e *versionRefusalError) Unwrap() error { return e.err }
 
 // Error names the way out the versions the server serves point to: one
-// serving a newer version than this release's retired it, one serving only
-// older ones predates this release.
+// serving only newer versions than this release's retired it, one serving
+// only older ones predates this release, one serving both may be either.
 func (e *versionRefusalError) Error() string {
 	refused := "This release of terraform-provider-mergify calls Mergify's API as version " + apiVersion + ", which this Mergify server does not serve"
 	if len(e.served) == 0 {
 		return refused + ". Upgrade Mergify, or upgrade terraform-provider-mergify: " + howToUpgrade
 	}
-	refused += " (it serves " + strings.Join(e.served, ", ") + "). "
-	switch newest := e.served[len(e.served)-1]; {
-	case newest > apiVersion:
+	names := make([]string, len(e.served))
+	for i, version := range e.served {
+		names[i] = version.String()
+	}
+	refused += " (it serves " + strings.Join(names, ", ") + "). "
+	switch {
+	case e.served[0].compare(pinnedVersion) > 0:
 		return refused + "Upgrade terraform-provider-mergify: " + howToUpgrade
-	case newest < apiVersion:
+	case e.served[len(e.served)-1].compare(pinnedVersion) < 0:
 		return refused + "Upgrade Mergify to a release that serves " + apiVersion +
 			", or use an older release of terraform-provider-mergify: lower the version of Mergifyio/mergify in required_providers, then run `terraform init -upgrade`."
 	default:
@@ -143,13 +195,13 @@ func versionRefusal(err *APIError) *versionRefusalError {
 		ServedVersions []string `json:"served_versions"`
 	}
 	_ = json.Unmarshal([]byte(err.Body), &body)
-	var served []string
-	for _, version := range body.ServedVersions {
-		if isDate(version) {
+	var served []fullVersion
+	for _, value := range body.ServedVersions {
+		if version, ok := parseFullVersion(value); ok {
 			served = append(served, version)
 		}
 	}
-	slices.Sort(served)
+	slices.SortFunc(served, fullVersion.compare)
 	return &versionRefusalError{err: err, served: served}
 }
 
