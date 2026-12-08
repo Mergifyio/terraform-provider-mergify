@@ -131,10 +131,6 @@ Optional:
   request for such a rule on a base branch where this is `false`. Left
   out, the policy does not set it.
 
-  `false` is in preview and available on request: until Mergify Support
-  enables it for your organization, the apply fails with
-  `batch_pull_request = false is not available to this organization`.
-
 A pattern the API refuses fails the apply with `Invalid merge queue
 policy target pattern`, a name another policy of the same organization
 or repository holds with `Merge queue policy name already taken`. An
