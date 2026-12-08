@@ -306,6 +306,8 @@ func addMergeQueuePolicyError(diags *diag.Diagnostics, action string, err error)
 	code, detail := APIErrorCode(err)
 	switch code {
 	case "MERGE_QUEUE_SETTING_NOT_AVAILABLE":
+		// Only a Mergify server released before `false` was open to every
+		// organization still answers it.
 		diags.AddAttributeError(path.Root("settings").AtName("batch_pull_request"), "batch_pull_request = false is not available to this organization", detail)
 	case "MERGE_QUEUE_POLICY_INVALID_PATTERN":
 		diags.AddAttributeError(path.Root("target"), "Invalid merge queue policy target pattern", detail)
