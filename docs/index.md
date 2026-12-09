@@ -90,7 +90,12 @@ Before Mergify stops serving the version a release calls, the provider warns
 you of the date it stops in the output of each `terraform plan` or
 `terraform apply` that calls Mergify: upgrade the provider before then.
 
+On Mergify Enterprise, use a release of the provider that works with your
+Mergify release: [Mergify Enterprise compatibility][compatibility] lists
+them.
+
 [versions]: https://docs.mergify.com/api/versions
+[compatibility]: https://docs.mergify.com/enterprise/compatibility
 
 ## Schema
 

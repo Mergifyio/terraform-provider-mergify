@@ -4,7 +4,7 @@
 file = "api-public-2026-11-20.13.json"
 # sha256 of `file`, and of the copy.
 source = "148767d1717c46c9d1b78b108824f73bef1fc918655ba038338e64cd38935f2b"
-copy = "49c79e38d2771fc22c00d2fde898704d174dc1a42a5bd55d45866ffe58c616d6"
+copy = "5a201b0e5ca271e085cbb31d8abb54b7470458c4b224aba1a2ddb4c385d169cb"
 operations = [
     "POST /ci/{owner}/oidc/trust-policies",
     "DELETE /ci/{owner}/oidc/trust-policies/{trust_policy_id}",
@@ -20,11 +20,11 @@ operations = [
     "DELETE /orgs/{owner}/merge-queue/policies/{policy_id}",
     "GET /orgs/{owner}/merge-queue/policies/{policy_id}",
     "PATCH /orgs/{owner}/merge-queue/policies/{policy_id}",
+    "GET /orgs/{owner}/repositories",
     "GET /orgs/{owner}/repositories/{repository}/merge-queue/branches/{branch_name}/settings",
     "POST /orgs/{owner}/repositories/{repository}/merge-queue/policies",
     "DELETE /orgs/{owner}/repositories/{repository}/merge-queue/policies/{policy_id}",
     "GET /orgs/{owner}/repositories/{repository}/merge-queue/policies/{policy_id}",
     "PATCH /orgs/{owner}/repositories/{repository}/merge-queue/policies/{policy_id}",
     "PUT /products/{owner}/{repository}",
-    "GET /repos/{owner}",
 ]

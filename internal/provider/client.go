@@ -210,18 +210,24 @@ func versionRefusal(err *APIError) *versionRefusalError {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	_, err := c.send(ctx, method, path, body, out)
+	return err
+}
+
+// send is do, giving the answer's headers too.
+func (c *Client) send(ctx context.Context, method, path string, body, out any) (http.Header, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("marshal request body: %w", err)
+			return nil, fmt.Errorf("marshal request body: %w", err)
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, bodyReader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
@@ -233,7 +239,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	c.sunset.note(resp.Header.Get("Mergify-Version-Sunset"))
@@ -242,39 +248,100 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if resp.StatusCode >= 400 {
 		apiErr := &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: string(respBody)}
 		if refusal := versionRefusal(apiErr); refusal != nil {
-			return refusal
+			return nil, refusal
 		}
-		return apiErr
+		return nil, apiErr
 	}
 
 	if out != nil && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {
-			return fmt.Errorf("decode response body: %w", err)
+			return nil, fmt.Errorf("decode response body: %w", err)
 		}
 	}
-	return nil
+	return resp.Header, nil
 }
 
-type Repository struct {
-	Name            string   `json:"name"`
-	EnabledProducts []string `json:"enabled_products"`
+type repositoriesPage struct {
+	// A pointer, to tell an answer without the list from an empty page.
+	Repositories *[]struct {
+		Name            string   `json:"name"`
+		EnabledProducts []string `json:"enabled_products"`
+	} `json:"repositories"`
 }
 
-type listRepositoriesResponse struct {
-	Repositories []Repository `json:"repositories"`
-}
-
+// GetRepositoryProducts reads the repository's products from the
+// organization's list of repositories: found is false when the list leaves it
+// out, Mergify not knowing it or it being archived. Not from the repository's
+// own route, which refuses an application key a repository it does not know.
 func (c *Client) GetRepositoryProducts(ctx context.Context, owner, repository string) (products []string, found bool, err error) {
-	var resp listRepositoriesResponse
-	if err := c.do(ctx, http.MethodGet, "/repos/"+owner, nil, &resp); err != nil {
-		return nil, false, err
+	path := "/orgs/" + url.PathEscape(owner) + "/repositories"
+	query := url.Values{"per_page": {"100"}}
+	for {
+		var page repositoriesPage
+		header, err := c.send(ctx, http.MethodGet, path+"?"+query.Encode(), nil, &page)
+		if IsNotFound(err) {
+			return nil, false, fmt.Errorf(
+				"%w: Mergify does not list the repositories of %s. Either Mergify is not installed on %s, or this Mergify server "+
+					"is older than this release of terraform-provider-mergify: upgrade Mergify, or use a release of the provider "+
+					"that works with it (https://docs.mergify.com/enterprise/compatibility)",
+				err, owner, owner,
+			)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if page.Repositories == nil {
+			return nil, false, fmt.Errorf("GET %s: Mergify's answer holds no list of repositories", path)
+		}
+		for _, r := range *page.Repositories {
+			if strings.EqualFold(r.Name, repository) {
+				return r.EnabledProducts, true, nil
+			}
+		}
+		cursor, err := nextCursor(header)
+		if err != nil {
+			return nil, false, fmt.Errorf("GET %s: %w", path, err)
+		}
+		if cursor == "" {
+			return nil, false, nil
+		}
+		if cursor == query.Get("cursor") {
+			return nil, false, fmt.Errorf("GET %s: the next page Mergify links to is the page it answered", path)
+		}
+		query.Set("cursor", cursor)
 	}
-	for _, r := range resp.Repositories {
-		if r.Name == repository {
-			return r.EnabledProducts, true, nil
+}
+
+// nextCursor is the cursor of the answer's `next` link (RFC 8288), "" when it
+// has none: the next page is asked of the provider's own endpoint, whatever
+// host the link names.
+func nextCursor(header http.Header) (string, error) {
+	for _, field := range header.Values("Link") {
+		for _, link := range strings.Split(field, ",") {
+			target, params, _ := strings.Cut(link, ";")
+			if !relIsNext(params) {
+				continue
+			}
+			target = strings.Trim(strings.TrimSpace(target), "<>")
+			if u, err := url.Parse(target); err == nil && u.Query().Get("cursor") != "" {
+				return u.Query().Get("cursor"), nil
+			}
+			return "", fmt.Errorf("the next link Mergify answered names no cursor: %s", target)
 		}
 	}
-	return nil, false, nil
+	return "", nil
+}
+
+func relIsNext(params string) bool {
+	for _, param := range strings.Split(params, ";") {
+		name, value, _ := strings.Cut(param, "=")
+		if strings.EqualFold(strings.TrimSpace(name), "rel") {
+			return slices.ContainsFunc(strings.Fields(strings.Trim(strings.TrimSpace(value), `"`)), func(rel string) bool {
+				return strings.EqualFold(rel, "next")
+			})
+		}
+	}
+	return false
 }
 
 type setProductsRequest struct {

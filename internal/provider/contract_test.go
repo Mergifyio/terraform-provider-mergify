@@ -150,11 +150,12 @@ func TestContractCheckFailsARequestOutsideTheContract(t *testing.T) {
 		method, path string
 		sent         bool
 	}{
-		{http.MethodGet, "/repos/acme", true},
+		{http.MethodGet, "/orgs/acme/repositories", true},
 		{http.MethodPut, "/integrations/acme/configuration/slack/c%2F1/merge_queue_notification/n1", true},
-		{http.MethodPost, "/repos/acme", false},
-		{http.MethodGet, "/repos/acme/extra", false},
-		{http.MethodGet, "/repos/", false},
+		{http.MethodPost, "/orgs/acme/repositories", false},
+		{http.MethodGet, "/orgs/acme/repositories/engine", false},
+		{http.MethodGet, "/orgs//repositories", false},
+		{http.MethodGet, "/repos/acme", false},
 	} {
 		req, err := http.NewRequest(tc.method, "http://127.0.0.1:1"+tc.path, nil)
 		if err != nil {
