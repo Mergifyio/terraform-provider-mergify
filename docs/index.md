@@ -80,7 +80,7 @@ those names too.
 ## API version
 
 Each release of the provider calls one [API version][versions] of the
-Mergify API: this release calls `2026-11-20.0`, whatever version your
+Mergify API: this release calls `2026-11-20.13`, whatever version your
 organization is on. Moving your organization to a newer version does not
 move the provider. Upgrading the provider does: raise the `version` of
 `Mergifyio/mergify` in `required_providers`, then run

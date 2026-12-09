@@ -19,6 +19,8 @@ jobs:
 
       - run: go vet ./...
 
+      - run: python3 tools/pin-api-contract --check
+
       # The resource tests drive a real Terraform CLI against a fake Mergify
       # API; terraform-plugin-testing downloads the CLI when none is installed.
       - run: go test ./...

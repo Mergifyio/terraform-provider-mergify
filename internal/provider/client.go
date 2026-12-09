@@ -22,7 +22,7 @@ import (
 // The full Mergify API version this provider release is built against,
 // `YYYY-MM-DD.N`: a server serving only an older point of that date refuses
 // it, rather than answering 404 on the additions it calls.
-const apiVersion = "2026-11-20.0"
+const apiVersion = "2026-11-20.13"
 
 // pinnedVersion is apiVersion, read.
 var pinnedVersion = func() fullVersion {
@@ -76,12 +76,16 @@ func (c *Client) warnOfSunset(diags *diag.Diagnostics) {
 	)
 }
 
+// transport carries every Client's requests: the default one, but in the
+// tests, which hold each request to the API contract.
+var transport http.RoundTripper
+
 func NewClient(endpoint, token, version string) *Client {
 	return &Client{
 		endpoint:  strings.TrimRight(endpoint, "/"),
 		token:     token,
 		userAgent: "terraform-provider-mergify/" + version,
-		http:      &http.Client{},
+		http:      &http.Client{Transport: transport},
 	}
 }
 

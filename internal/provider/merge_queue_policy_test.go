@@ -629,6 +629,19 @@ func TestRepositoryMergeQueuePolicy(t *testing.T) {
 				ImportStateVerify: true,
 			},
 			{
+				Config: repositoryPolicyConfig(srv, "engine", strings.Replace(repositoryPolicy, "batch_pull_request = false", "batch_pull_request = true", 1)),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "settings.batch_pull_request", "true"),
+					checkRequested(api, "PATCH /orgs/acme/repositories/engine/merge-queue/policies/[-0-9a-f]+"),
+					checkOnlyPolicy(api, func(p *fakePolicy) error {
+						if p.repository != "engine" || !*p.body.Settings.BatchPullRequest {
+							return fmt.Errorf("got %s %+v, want engine's, batch_pull_request true", p.repository, p.body.Settings)
+						}
+						return nil
+					}),
+				),
+			},
+			{
 				// Another repository is another policy: the first one is
 				// deleted, not left behind.
 				Config: repositoryPolicyConfig(srv, "docs", repositoryPolicy),
