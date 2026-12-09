@@ -36,8 +36,8 @@ func TestClientNamesAPIVersion(t *testing.T) {
 	if _, err := client.GetDefaultProducts(context.Background(), "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if version := <-got; version != "2026-11-20.0" {
-		t.Errorf("Mergify-Version: got %q, want %q", version, "2026-11-20.0")
+	if version := <-got; version != apiVersion {
+		t.Errorf("Mergify-Version: got %q, want %q", version, apiVersion)
 	}
 }
 
