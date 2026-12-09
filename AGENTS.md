@@ -28,3 +28,23 @@ version ([API Versions](https://docs.mergify.com/api/versions)). So:
 - A moved pin reaches users only with a release: a `v*` tag pushed on
   `main` runs `.github/workflows/release.yml`, which builds and publishes
   it.
+
+## The API contract
+
+`internal/provider/contract/api.json` is the contract the provider calls:
+the operations `api.provenance.toml` beside it lists, cut by
+`tools/pin-api-contract` from the document Mergify released for the version
+`apiVersion` names (`api-public-<date>.<point>.json`), which is never
+rewritten. Each release carries it, and it says which Mergify servers the
+release works with.
+
+- The tests hold every request the provider sends to it: one to an operation
+  it lacks fails, and a run of the whole suite fails when no test calls one
+  of its operations.
+- Copy with `tools/pin-api-contract --source <directory>`, a directory
+  holding the documents of the pinned date's points: it cuts the pinned
+  point's document or, when that point lacks an operation listed, the newest
+  one, and then moves `apiVersion`, and the registry page naming it, to that
+  point. CI runs `--check`.
+- Mergify's maintainers hold those documents: in an outside contribution,
+  list the operation in `api.provenance.toml`, and a maintainer copies it.

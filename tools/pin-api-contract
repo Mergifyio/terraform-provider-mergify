@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Pin the contract of the Mergify API version this provider calls (AGENTS.md,
+"The API contract")."""
+
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "internal/provider/contract"
+COPY = CONTRACT / "api.json"
+PROVENANCE = CONTRACT / "api.provenance.toml"
+CLIENT_GO = ROOT / "internal/provider/client.go"
+REGISTRY_PAGE = ROOT / "docs/index.md"
+FULL_VERSION = r"\d{4}-\d{2}-\d{2}\.\d+"
+DOCUMENT = re.compile(rf"^api-public-(?P<version>{FULL_VERSION})\.json$")
+METHODS = ("get", "put", "post", "delete", "patch")
+OPERATION = re.compile(r"(GET|PUT|POST|DELETE|PATCH) /\S*")
+API_VERSION = re.compile(rf'^const apiVersion = "({FULL_VERSION})"$', re.MULTILINE)
+# How the registry page names it, a test holding the two together.
+NAMED = re.compile(rf"(this release calls\s+`){FULL_VERSION}(`)")
+
+
+def api_version() -> str:
+    match = API_VERSION.search(CLIENT_GO.read_text())
+    if match is None:
+        sys.exit(f"{CLIENT_GO.relative_to(ROOT)}: no `const apiVersion` line")
+    return match.group(1)
+
+
+def write_api_version(version: str) -> None:
+    CLIENT_GO.write_text(API_VERSION.sub(f'const apiVersion = "{version}"', CLIENT_GO.read_text(), count=1))
+    REGISTRY_PAGE.write_text(NAMED.sub(rf"\g<1>{version}\g<2>", REGISTRY_PAGE.read_text(), count=1))
+
+
+def point(version: str) -> int:
+    return int(version.partition(".")[2])
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def schemas_used(node: object, components: dict, found: set[str]) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            prefix = "#/components/schemas/"
+            if not ref.startswith(prefix):
+                sys.exit(f"cannot follow {ref}: only {prefix}* is copied")
+            name = ref.removeprefix(prefix)
+            if name not in found:
+                found.add(name)
+                schemas_used(components[name], components, found)
+        for value in node.values():
+            schemas_used(value, components, found)
+    elif isinstance(node, list):
+        for value in node:
+            schemas_used(value, components, found)
+
+
+# What only documents an operation: the copy holds what a request and an
+# answer may carry, so that a reworded description does not change it.
+DOCUMENTATION = frozenset(
+    {"description", "summary", "title", "examples", "example", "externalDocs", "tags",
+     "operationId", "headers", "links"}
+)
+
+
+def without_documentation(node: object, names: bool = False) -> object:
+    """`node` without DOCUMENTATION keywords; `names` when its keys are
+    property names, which are kept whatever they are."""
+    if isinstance(node, dict):
+        return {
+            key: without_documentation(value, names=key == "properties" and not names)
+            for key, value in node.items()
+            if names or (key not in DOCUMENTATION and not key.startswith("x-"))
+        }
+    if isinstance(node, list):
+        return [without_documentation(value) for value in node]
+    return node
+
+
+def cut(document: dict, operations: list[str]) -> dict:
+    """The listed operations of `document`, with the schemas they use."""
+    paths: dict[str, dict] = {}
+    for operation in operations:
+        method, _, path = operation.partition(" ")
+        item = document["paths"].get(path, {})
+        if method.lower() not in METHODS or method.lower() not in item:
+            sys.exit(f"{operation}: not an operation of the document")
+        kept = paths.setdefault(path, {k: v for k, v in item.items() if k not in METHODS})
+        kept[method.lower()] = item[method.lower()]
+    components = document.get("components", {}).get("schemas", {})
+    used: set[str] = set()
+    schemas_used(paths, components, used)
+    return without_documentation({
+        "openapi": document["openapi"],
+        "info": {"version": document["info"]["version"]},
+        "servers": document["servers"],
+        "paths": {path: paths[path] for path in sorted(paths)},
+        "components": {"schemas": {name: components[name] for name in sorted(used)}},
+    })
+
+
+def serialize(document: dict) -> bytes:
+    return (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def provenance_text(source: str, source_hash: str, copy_hash: str, operations: list[str]) -> str:
+    listed = "".join(f'    "{operation}",\n' for operation in operations)
+    return f"""\
+# contract/api.json: the operations below, cut by tools/pin-api-contract from
+# `file`, the document Mergify released for that API version, which is never
+# rewritten. List an operation here to call it, then copy again.
+file = "{source}"
+# sha256 of `file`, and of the copy.
+source = "{source_hash}"
+copy = "{copy_hash}"
+operations = [
+{listed}]
+"""
+
+
+def read_provenance() -> dict:
+    if not PROVENANCE.exists():
+        sys.exit(f"{PROVENANCE.relative_to(ROOT)} does not exist")
+    provenance = tomllib.loads(PROVENANCE.read_text())
+    if wrong := [o for o in provenance["operations"] if not OPERATION.fullmatch(o)]:
+        sys.exit(f"{PROVENANCE.relative_to(ROOT)}: not `<METHOD> <path>`, the method in capitals: {wrong}")
+    return provenance
+
+
+def holds(document: dict, operations: list[str]) -> bool:
+    return all(
+        method.lower() in document["paths"].get(path, {})
+        for method, _, path in (operation.partition(" ") for operation in operations)
+    )
+
+
+def pin(directory: pathlib.Path) -> None:
+    provenance = read_provenance()
+    operations = sorted(set(provenance["operations"]), key=lambda o: (o.split(" ")[1], o))
+    version = api_version()
+    date = version.partition(".")[0]
+    if not directory.is_dir():
+        sys.exit(f"--source {directory}: not a directory")
+    documents = {
+        m["version"]: p
+        for p in directory.iterdir()
+        if (m := DOCUMENT.match(p.name)) and m["version"].partition(".")[0] == date
+    }
+    if not documents:
+        sys.exit(f"{directory} holds no document of a point of {date}")
+    newest = max(documents, key=point)
+    if point(newest) < point(version):
+        sys.exit(f"the newest document of {date} in {directory} is {newest}, older than {version}")
+    # The pinned point's own document while it holds every listed operation, so
+    # that the pin moves only for an operation that point lacks.
+    source = newest
+    if version in documents and holds(json.loads(documents[version].read_bytes()), operations):
+        source = version
+    data = documents[source].read_bytes()
+    document = json.loads(data)
+    if document["info"]["version"] != source:
+        sys.exit(f"{documents[source].name} is the document of {document['info']['version']}")
+    contract = cut(document, operations)
+    contract["info"]["version"] = version
+    copy = serialize(contract)
+    if COPY.exists() and COPY.read_bytes() == copy:
+        if (provenance.get("copy"), provenance["operations"]) == (sha256(copy), operations):
+            print(f"unchanged: {documents[source].name} cuts the copy already pinned")
+            return
+        # The same copy keeps naming the document it was cut from.
+        PROVENANCE.write_text(provenance_text(provenance["file"], provenance["source"], sha256(copy), operations))
+        print(f"listed the {len(operations)} operations of the copy already pinned")
+        return
+    if source != version:
+        contract["info"]["version"] = version = source
+        copy = serialize(contract)
+        write_api_version(version)
+    COPY.write_bytes(copy)
+    PROVENANCE.write_text(provenance_text(documents[source].name, sha256(data), sha256(copy), operations))
+    print(f"copied {len(operations)} operations of {documents[source].name}, {version}")
+
+
+def check() -> None:
+    provenance = read_provenance()
+    problems = []
+    copy = COPY.read_bytes()
+    if sha256(copy) != provenance["copy"]:
+        problems.append(
+            f"{COPY.relative_to(ROOT)} is not the copy {PROVENANCE.relative_to(ROOT)} names:"
+            " list what changed there, then copy again with tools/pin-api-contract"
+        )
+    document = json.loads(copy)
+    version = api_version()
+    if document["info"]["version"] != version:
+        problems.append(
+            f"{COPY.relative_to(ROOT)} is the contract of {document['info']['version']},"
+            f" {CLIENT_GO.relative_to(ROOT)} pins {version}: copy that version's"
+        )
+    copied = sorted(
+        f"{method.upper()} {path}"
+        for path, item in document["paths"].items()
+        for method in item
+        if method in METHODS
+    )
+    if copied != sorted(provenance["operations"]):
+        problems.append(
+            f"{COPY.relative_to(ROOT)} does not hold exactly the operations"
+            f" {PROVENANCE.relative_to(ROOT)} lists: copy again with tools/pin-api-contract"
+        )
+    for problem in problems:
+        print(f"::error::{problem}")
+    if problems:
+        sys.exit(1)
+    print(f"ok: {COPY.relative_to(ROOT)} is the {version} contract of {provenance['file']}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument(
+        "--check",
+        action="store_true",
+        help="check the copy is the one its provenance names, of the version the provider pins",
+    )
+    modes.add_argument(
+        "--source",
+        type=pathlib.Path,
+        help="copy from this directory, which holds the documents Mergify released for"
+        " points of the pinned date (api-public-<date>.<point>.json)",
+    )
+    arguments = parser.parse_args()
+    if arguments.check:
+        check()
+    else:
+        pin(arguments.source)
+
+
+if __name__ == "__main__":
+    main()
