@@ -1,23 +1,29 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 // fakeProductsAPI mimics the product routes of the Mergify API for the
-// organization `acme`, whose one repository is `engine`.
+// organization `acme`, whose repositories are `docs`, and `engine` until it
+// is gone.
 type fakeProductsAPI struct {
 	mu       sync.Mutex
 	engine   []string
+	gone     bool
 	defaults []string
 }
 
@@ -26,6 +32,12 @@ func newFakeProductsAPI(t *testing.T) (*fakeProductsAPI, *httptest.Server) {
 	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
 	return api, srv
+}
+
+func (a *fakeProductsAPI) set(update func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	update()
 }
 
 func (a *fakeProductsAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,10 +53,22 @@ func (a *fakeProductsAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 	switch r.Method + " " + r.URL.Path {
-	case "GET /repos/acme":
-		writeJSON(w, http.StatusOK, map[string]any{
-			"repositories": []map[string]any{{"name": "engine", "enabled_products": a.engine}},
-		})
+	case "GET /orgs/acme/repositories":
+		if r.URL.Query().Get("per_page") != "100" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"detail": "per_page: want the largest page, 100"})
+			return
+		}
+		// One repository a page, so that reaching `engine` takes the next
+		// link, which names another host than the endpoint.
+		repositories := []map[string]any{{"name": "docs", "enabled_products": []string{}}}
+		if !a.gone {
+			repositories = append(repositories, map[string]any{"name": "engine", "enabled_products": a.engine})
+		}
+		i, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
+		if i+1 < len(repositories) {
+			w.Header().Set("Link", fmt.Sprintf(`<https://elsewhere.example/v1/orgs/acme/repositories?cursor=%d&per_page=100>; rel="next"`, i+1))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"repositories": repositories[i : i+1]})
 	case "PUT /products/acme/engine":
 		set(&a.engine)
 	case "GET /default_products/acme":
@@ -101,6 +125,23 @@ func TestRepositoryProducts(t *testing.T) {
 				ImportStateId:     "acme/engine",
 				ImportStateVerify: true,
 			},
+			{
+				// Mergify no longer knows the repository: its products are
+				// planned to be set again.
+				PreConfig:          func() { api.set(func() { api.gone = true }) },
+				Config:             repositoryProductsConfig(srv, `["merge_queue"]`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionCreate),
+					},
+				},
+			},
+			{
+				PreConfig: func() { api.set(func() { api.gone = false }) },
+				Config:    repositoryProductsConfig(srv, `["merge_queue"]`),
+			},
 		},
 	})
 }
@@ -140,4 +181,76 @@ func TestOrganizationDefaultProducts(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestNextCursorReadsTheNextLink(t *testing.T) {
+	for _, tc := range []struct {
+		links []string
+		want  string
+	}{
+		{[]string{`<https://api.mergify.com/v1/orgs/acme/repositories?cursor=abc&per_page=100>; rel="next"`}, "abc"},
+		{[]string{`<https://x/?cursor=p>; rel="prev",<https://x/?cursor=n%3D>; rel="next"`}, "n="},
+		{[]string{`<https://x/?cursor=n>; REL = next`}, "n"},
+		{[]string{`<https://x/style.css>; rel=preload`, `<https://x/?cursor=n>; rel="next"`}, "n"},
+		{[]string{`<https://x/?cursor=p>; rel="prev"`}, ""},
+		{nil, ""},
+	} {
+		header := http.Header{"Link": tc.links}
+		if got, err := nextCursor(header); err != nil || got != tc.want {
+			t.Errorf("nextCursor(%q): got %q, %v; want %q", tc.links, got, err, tc.want)
+		}
+	}
+	if _, err := nextCursor(http.Header{"Link": {`<https://x/?per_page=100>; rel="next"`}}); err == nil {
+		t.Error("a next link naming no cursor: got no error")
+	}
+}
+
+// A read that cannot walk the whole list fails, rather than reading the
+// repository as gone.
+func TestRepositoryProductsReadFailsWhenTheListCannotBeWalked(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		page2 func(w http.ResponseWriter)
+		want  string
+	}{
+		{"a refused second page", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "boom"})
+		}, "500"},
+		{"a second page linking to itself", func(w http.ResponseWriter) {
+			w.Header().Set("Link", `<https://x/?cursor=2&per_page=100>; rel="next"`)
+			writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
+		}, "the page it answered"},
+		{"a second page without the list", func(w http.ResponseWriter) {
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}, "holds no list of repositories"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("cursor") == "" {
+					w.Header().Set("Link", `<https://x/?cursor=2&per_page=100>; rel="next"`)
+					writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
+					return
+				}
+				tc.page2(w)
+			}))
+			t.Cleanup(srv.Close)
+
+			_, found, err := NewClient(srv.URL, "test-token", "test").GetRepositoryProducts(context.Background(), "acme", "engine")
+			if err == nil || found || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got found=%v, %v; want an error saying %q", found, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepositoryProductsReadSaysWhatToDoOnAServerWithoutTheList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "Not Found"})
+	}))
+	t.Cleanup(srv.Close)
+
+	_, _, err := NewClient(srv.URL, "test-token", "test").GetRepositoryProducts(context.Background(), "acme", "engine")
+	if err == nil || !IsNotFound(err) || !strings.Contains(err.Error(), "upgrade Mergify, or use a release of the provider") {
+		t.Errorf("got %v", err)
+	}
 }
