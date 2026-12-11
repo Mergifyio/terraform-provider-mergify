@@ -1,0 +1,6 @@
+Revision history for #55:
+
+rev 2 (content) 2026-12-11 08:16 UTC
+rev 1 (initial) 2026-12-11 08:16 UTC
+
+<!-- mergify-revision-data: {"schema_version":1,"pull_number":55,"entries":[{"number":1,"change_type":"initial","old_sha":null,"new_sha":"5cf4492f18569f6968d0ff327c6d4ef2f1c6acae","timestamp_iso":"2026-12-11T08:16:51Z","reason":"","replay_sha":null,"compare_url":null},{"number":2,"change_type":"content","old_sha":"5cf4492f18569f6968d0ff327c6d4ef2f1c6acae","new_sha":"7e4dc162857b26316998dcc9c56898fdf5bfa5fc","timestamp_iso":"2026-12-11T08:16:51Z","reason":"","replay_sha":null,"compare_url":"https://github.com/Mergifyio/terraform-provider-mergify/compare/5cf4492f18569f6968d0ff327c6d4ef2f1c6acae...7e4dc162857b26316998dcc9c56898fdf5bfa5fc"}]} -->
