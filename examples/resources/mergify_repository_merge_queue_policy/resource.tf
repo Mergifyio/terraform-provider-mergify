@@ -5,7 +5,8 @@ resource "mergify_repository_merge_queue_policy" "main" {
 
   target = {
     branches = {
-      include_patterns = ["main"]
+      mode    = "only"
+      include = ["main"]
     }
   }
 

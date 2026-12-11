@@ -13,7 +13,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
@@ -37,8 +41,10 @@ type fakeMergeQueuePoliciesAPI struct {
 	maxPolicies int
 	policies    map[string]*fakePolicy
 	created     int
-	// Every request, as `<method> <escaped path>`.
+	// Every request, as `<method> <escaped path>`, and the target of every
+	// write.
 	requests []string
+	targets  []string
 }
 
 func newFakeMergeQueuePoliciesAPI(t *testing.T) (*fakeMergeQueuePoliciesAPI, *httptest.Server) {
@@ -89,6 +95,31 @@ func (a *fakeMergeQueuePoliciesAPI) only() (*fakePolicy, error) {
 	return nil, nil
 }
 
+// answered is the policy as the API answers it: each selection, and the
+// deprecated patterns it makes.
+func answered(policy MergeQueuePolicy) any {
+	type selection struct {
+		PolicySelection
+		IncludePatterns []string `json:"include_patterns"`
+		ExcludePatterns []string `json:"exclude_patterns"`
+	}
+	of := func(s MergeQueuePolicySelection) *selection {
+		return &selection{s.PolicySelection, s.IncludePatterns, s.ExcludePatterns}
+	}
+	answer := struct {
+		MergeQueuePolicy
+		Target struct {
+			Repositories *selection `json:"repositories"`
+			Branches     *selection `json:"branches"`
+		} `json:"target"`
+	}{MergeQueuePolicy: policy}
+	if policy.Target.Repositories != nil {
+		answer.Target.Repositories = of(*policy.Target.Repositories)
+	}
+	answer.Target.Branches = of(policy.Target.Branches)
+	return answer
+}
+
 func writeAPIError(w http.ResponseWriter, status int, code, detail string) {
 	writeJSON(w, status, map[string]string{"detail": detail, "error_code": code})
 }
@@ -108,20 +139,91 @@ func checkPattern(pattern string, defaultBranchAllowed bool) string {
 	return ""
 }
 
-func matchesPattern(pattern, name string) bool {
-	switch pattern {
-	case "~ALL":
-		return true
-	case "~DEFAULT_BRANCH":
-		return name == "main"
+func (s MergeQueuePolicySelection) matches(name string) bool {
+	match := func(pattern string) bool {
+		matched, _ := pathpkg.Match(pattern, name)
+		return matched
 	}
-	matched, _ := pathpkg.Match(pattern, name)
-	return matched
+	return (s.Mode == "all" || slices.ContainsFunc(s.Include, match)) && !slices.ContainsFunc(s.Exclude, match)
 }
 
-func (p MergeQueuePolicyPatterns) matches(name string) bool {
-	return slices.ContainsFunc(p.IncludePatterns, func(pattern string) bool { return matchesPattern(pattern, name) }) &&
-		!slices.ContainsFunc(p.ExcludePatterns, func(pattern string) bool { return matchesPattern(pattern, name) })
+// normalize checks a selection as the API does, saves the deprecated
+// patterns as the selection they make, the repositories as GitHub spells
+// them, and answers the patterns the selection makes, or the error code and
+// detail of the refusal. The patterns keep a name Mergify does not know,
+// which `include` and `exclude` refuse.
+func (a *fakeMergeQueuePoliciesAPI) normalize(s *MergeQueuePolicySelection, repositories bool) (string, string) {
+	if s.IncludePatterns != nil {
+		if s.Mode != "" || s.Include != nil || s.Exclude != nil {
+			return "", "send `mode`, `include` and `exclude`, or the deprecated patterns, not both"
+		}
+		if len(s.IncludePatterns) == 0 {
+			return "", "include_patterns: at least one"
+		}
+		for _, pattern := range append(slices.Clone(s.IncludePatterns), s.ExcludePatterns...) {
+			if problem := checkPattern(pattern, !repositories); problem != "" {
+				return "MERGE_QUEUE_POLICY_INVALID_PATTERN", problem
+			}
+		}
+		// The repositories of the fake all have `main` as their default
+		// branch.
+		saved := func(patterns []string) []string {
+			out := []string{}
+			for _, pattern := range patterns {
+				if pattern == "~DEFAULT_BRANCH" {
+					pattern = "main"
+				}
+				out = append(out, pattern)
+			}
+			return out
+		}
+		include, exclude := saved(s.IncludePatterns), saved(s.ExcludePatterns)
+		switch {
+		case slices.Contains(exclude, "~ALL"):
+			s.PolicySelection = PolicySelection{Mode: "only", Include: []string{}, Exclude: []string{}}
+		case slices.Contains(include, "~ALL"):
+			s.PolicySelection = PolicySelection{Mode: "all", Include: []string{}, Exclude: exclude}
+		default:
+			s.PolicySelection = PolicySelection{Mode: "only", Include: include, Exclude: exclude}
+		}
+	} else {
+		if s.ExcludePatterns != nil {
+			return "", "send `mode`, `include` and `exclude`, or the deprecated patterns, not both"
+		}
+		if problem := checkSelection(&s.PolicySelection); problem != "" {
+			return "", problem
+		}
+		for _, name := range append(slices.Clone(s.Include), s.Exclude...) {
+			if strings.HasPrefix(name, "~") {
+				return "MERGE_QUEUE_POLICY_INVALID_PATTERN", "`" + name + "`: `include` and `exclude` take no `~` pattern"
+			}
+			if problem := checkPattern(name, false); problem != "" {
+				return "MERGE_QUEUE_POLICY_INVALID_PATTERN", problem
+			}
+		}
+	}
+	lookup := func(name string) (string, bool) {
+		known := slices.IndexFunc(a.repos, func(repo string) bool { return strings.EqualFold(repo, name) })
+		if known < 0 {
+			return "", false
+		}
+		return a.repos[known], true
+	}
+	if repositories {
+		for _, names := range [][]string{s.Include, s.Exclude} {
+			// The patterns keep a name Mergify does not know.
+			if unknown := spellAsGitHub(names, lookup); unknown != "" && s.IncludePatterns == nil {
+				return "MERGE_QUEUE_POLICY_REPOSITORY_UNKNOWN", fmt.Sprintf("%s has no repository Mergify's GitHub App can access named %s.", a.owner, unknown)
+			}
+		}
+	}
+	s.IncludePatterns, s.ExcludePatterns = s.Include, s.Exclude
+	if s.Mode == "all" {
+		s.IncludePatterns = []string{"~ALL"}
+	} else if len(s.Include) == 0 {
+		s.IncludePatterns, s.ExcludePatterns = []string{"~ALL"}, []string{"~ALL"}
+	}
+	return "", ""
 }
 
 // resolve answers the merge queue settings of a base branch: the safest
@@ -132,7 +234,7 @@ func (a *fakeMergeQueuePoliciesAPI) resolve(repository, branch string) map[strin
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	policies := []MergeQueuePolicy{}
+	policies := []any{}
 	setting := map[bool][]string{}
 	for _, id := range ids {
 		p := a.policies[id]
@@ -143,7 +245,7 @@ func (a *fakeMergeQueuePoliciesAPI) resolve(repository, branch string) map[strin
 		if !applies {
 			continue
 		}
-		policies = append(policies, p.body)
+		policies = append(policies, answered(p.body))
 		if v := p.body.Settings.BatchPullRequest; v != nil {
 			setting[*v] = append(setting[*v], id)
 		}
@@ -180,9 +282,9 @@ func decodeStrict(r *http.Request, fields ...string) (map[string]json.RawMessage
 	return body, ""
 }
 
-// validate checks a policy as the API does before writing it, and answers
-// the refusal when there is one.
-func (a *fakeMergeQueuePoliciesAPI) validate(w http.ResponseWriter, repository, id string, policy MergeQueuePolicy) bool {
+// validate checks a policy as the API does before writing it, saves its
+// target as the API does, and answers the refusal when there is one.
+func (a *fakeMergeQueuePoliciesAPI) validate(w http.ResponseWriter, repository, id string, policy *MergeQueuePolicy) bool {
 	if (repository == "") != (policy.Target.Repositories != nil) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "target: wrong shape for the scope"})
 		return false
@@ -191,20 +293,20 @@ func (a *fakeMergeQueuePoliciesAPI) validate(w http.ResponseWriter, repository, 
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "enforcement: invalid"})
 		return false
 	}
-	all := []MergeQueuePolicyPatterns{policy.Target.Branches}
+	selections := []*MergeQueuePolicySelection{&policy.Target.Branches}
 	if policy.Target.Repositories != nil {
-		all = append(all, *policy.Target.Repositories)
+		selections = append(selections, policy.Target.Repositories)
 	}
-	for i, patterns := range all {
-		if len(patterns.IncludePatterns) == 0 || patterns.ExcludePatterns == nil {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "include_patterns: at least one"})
+	for i, selection := range selections {
+		code, problem := a.normalize(selection, i == 1)
+		switch {
+		case problem == "":
+		case code == "":
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": problem})
 			return false
-		}
-		for _, pattern := range append(slices.Clone(patterns.IncludePatterns), patterns.ExcludePatterns...) {
-			if problem := checkPattern(pattern, i == 0); problem != "" {
-				writeAPIError(w, http.StatusUnprocessableEntity, "MERGE_QUEUE_POLICY_INVALID_PATTERN", problem+". Fix the pattern the error names.")
-				return false
-			}
+		default:
+			writeAPIError(w, http.StatusUnprocessableEntity, code, problem+". Fix the target the error names.")
+			return false
 		}
 	}
 	if policy.Settings.BatchPullRequest == nil {
@@ -272,6 +374,7 @@ func (a *fakeMergeQueuePoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Req
 		body, problem := decodeStrict(r, "name", "enforcement", "target", "settings")
 		var policy MergeQueuePolicy
 		if problem == "" {
+			a.targets = append(a.targets, string(body["target"]))
 			raw, _ := json.Marshal(body)
 			if err := json.Unmarshal(raw, &policy); err != nil {
 				problem = err.Error()
@@ -284,10 +387,7 @@ func (a *fakeMergeQueuePoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Req
 		if policy.Enforcement == "" {
 			policy.Enforcement = "active"
 		}
-		if policy.Target.Branches.ExcludePatterns == nil {
-			policy.Target.Branches.ExcludePatterns = []string{}
-		}
-		if !a.validate(w, repository, "", policy) {
+		if !a.validate(w, repository, "", &policy) {
 			return
 		}
 		held := 0
@@ -302,7 +402,7 @@ func (a *fakeMergeQueuePoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Req
 			return
 		}
 		id := a.add(repository, policy)
-		writeJSON(w, http.StatusCreated, a.policies[id].body)
+		writeJSON(w, http.StatusCreated, answered(a.policies[id].body))
 		return
 	}
 
@@ -313,13 +413,14 @@ func (a *fakeMergeQueuePoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Req
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, stored.body)
+		writeJSON(w, http.StatusOK, answered(stored.body))
 	case http.MethodPatch:
 		body, problem := decodeStrict(r, "name", "enforcement", "target", "settings")
 		if problem != "" {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": problem})
 			return
 		}
+		a.targets = append(a.targets, string(body["target"]))
 		patched := stored.body
 		for field, raw := range body {
 			if string(raw) == "null" {
@@ -351,11 +452,11 @@ func (a *fakeMergeQueuePoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
-		if !a.validate(w, repository, stored.body.ID, patched) {
+		if !a.validate(w, repository, stored.body.ID, &patched) {
 			return
 		}
 		stored.body = patched
-		writeJSON(w, http.StatusOK, stored.body)
+		writeJSON(w, http.StatusOK, answered(stored.body))
 	case http.MethodDelete:
 		delete(a.policies, stored.body.ID)
 		w.WriteHeader(http.StatusNoContent)
@@ -394,6 +495,23 @@ func checkRequested(api *fakeMergeQueuePoliciesAPI, pattern string) resource.Tes
 	})
 }
 
+// checkSentTarget checks the target of the last write the fake API was
+// sent holds each of want.
+func checkSentTarget(api *fakeMergeQueuePoliciesAPI, want ...string) resource.TestCheckFunc {
+	return checkFake(api, func() error {
+		if len(api.targets) == 0 {
+			return fmt.Errorf("no write among %v", api.requests)
+		}
+		last := api.targets[len(api.targets)-1]
+		for _, part := range want {
+			if !strings.Contains(last, part) {
+				return fmt.Errorf("target sent: got %s, want %s in it", last, part)
+			}
+		}
+		return nil
+	})
+}
+
 func checkNoPolicy(api *fakeMergeQueuePoliciesAPI) resource.TestCheckFunc {
 	return checkFake(api, func() error {
 		if len(api.policies) != 0 {
@@ -427,15 +545,34 @@ const organizationPolicy = `
   name = "Batches without drafts"
   target = {
     repositories = {
-      include_patterns = ["~ALL"]
-      exclude_patterns = ["docs"]
+      mode    = "all"
+      exclude = ["docs"]
     }
     branches = {
-      include_patterns = ["~DEFAULT_BRANCH", "release/*"]
+      mode    = "only"
+      include = ["main", "release/*"]
     }
   }
   settings = {
     batch_pull_request = false
+  }
+`
+
+const organizationPolicyChanged = `
+  name        = "Drafts back on"
+  enforcement = "disabled"
+  target = {
+    repositories = {
+      mode    = "only"
+      include = ["Engine"]
+    }
+    branches = {
+      mode    = "all"
+      exclude = ["main"]
+    }
+  }
+  settings = {
+    batch_pull_request = true
   }
 `
 
@@ -459,11 +596,16 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 					}),
 					resource.TestCheckResourceAttr(name, "enforcement", "active"),
 					resource.TestCheckResourceAttr(name, "settings.batch_pull_request", "false"),
+					resource.TestCheckResourceAttr(name, "target.repositories.mode", "all"),
+					resource.TestCheckResourceAttr(name, "target.repositories.include.#", "0"),
+					resource.TestCheckTypeSetElemAttr(name, "target.repositories.exclude.*", "docs"),
 					resource.TestCheckTypeSetElemAttr(name, "target.repositories.include_patterns.*", "~ALL"),
 					resource.TestCheckTypeSetElemAttr(name, "target.repositories.exclude_patterns.*", "docs"),
+					resource.TestCheckResourceAttr(name, "target.branches.include.#", "2"),
 					resource.TestCheckResourceAttr(name, "target.branches.include_patterns.#", "2"),
 					resource.TestCheckResourceAttr(name, "target.branches.exclude_patterns.#", "0"),
 					checkRequested(api, "POST /orgs/acme/merge-queue/policies"),
+					checkSentTarget(api, `"mode":"all"`, `"mode":"only"`),
 					checkOnlyPolicy(api, func(p *fakePolicy) error {
 						got := p.body
 						switch {
@@ -473,8 +615,10 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 							return fmt.Errorf("got %+v", got)
 						case got.Settings.BatchPullRequest == nil || *got.Settings.BatchPullRequest:
 							return fmt.Errorf("batch_pull_request: got %v, want false", got.Settings.BatchPullRequest)
-						case !slices.Equal(got.Target.Repositories.ExcludePatterns, []string{"docs"}):
+						case got.Target.Repositories.Mode != "all" || !slices.Equal(got.Target.Repositories.Exclude, []string{"docs"}):
 							return fmt.Errorf("repositories: got %+v", got.Target.Repositories)
+						case got.Target.Branches.Mode != "only" || !sameElements(got.Target.Branches.Include, []string{"main", "release/*"}):
+							return fmt.Errorf("branches: got %+v", got.Target.Branches)
 						}
 						return nil
 					}),
@@ -488,23 +632,9 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 			},
 			{
 				// Every field changes in place, through a PATCH of the same
-				// policy.
-				Config: organizationPolicyConfig(srv, `
-  name        = "Drafts back on"
-  enforcement = "disabled"
-  target = {
-    repositories = {
-      include_patterns = ["engine"]
-    }
-    branches = {
-      include_patterns = ["~ALL"]
-      exclude_patterns = ["main"]
-    }
-  }
-  settings = {
-    batch_pull_request = true
-  }
-`),
+				// policy, and a repository named in another case than
+				// GitHub's keeps its spelling.
+				Config: organizationPolicyConfig(srv, organizationPolicyChanged),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttrWith(name, "id", func(value string) error {
 						if value != id {
@@ -513,7 +643,10 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 						return nil
 					}),
 					resource.TestCheckResourceAttr(name, "enforcement", "disabled"),
-					resource.TestCheckResourceAttr(name, "target.repositories.exclude_patterns.#", "0"),
+					resource.TestCheckResourceAttr(name, "target.repositories.include.0", "Engine"),
+					resource.TestCheckResourceAttr(name, "target.repositories.include_patterns.0", "Engine"),
+					resource.TestCheckResourceAttr(name, "target.repositories.exclude.#", "0"),
+					resource.TestCheckResourceAttr(name, "target.branches.include_patterns.0", "~ALL"),
 					checkRequested(api, "PATCH /orgs/acme/merge-queue/policies/[-0-9a-f]+"),
 					checkOnlyPolicy(api, func(p *fakePolicy) error {
 						got := p.body
@@ -522,14 +655,21 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 							return fmt.Errorf("got %+v", got)
 						case !*got.Settings.BatchPullRequest:
 							return fmt.Errorf("batch_pull_request: got false, want true")
-						case len(got.Target.Repositories.ExcludePatterns) != 0:
+						case !slices.Equal(got.Target.Repositories.Include, []string{"engine"}) || len(got.Target.Repositories.Exclude) != 0:
 							return fmt.Errorf("repositories: got %+v", got.Target.Repositories)
-						case !slices.Equal(got.Target.Branches.ExcludePatterns, []string{"main"}):
+						case got.Target.Branches.Mode != "all" || !slices.Equal(got.Target.Branches.Exclude, []string{"main"}):
 							return fmt.Errorf("branches: got %+v", got.Target.Branches)
 						}
 						return nil
 					}),
 				),
+			},
+			{
+				ResourceName:            name,
+				ImportState:             true,
+				ImportStateIdFunc:       importID(name, "acme"),
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"target.repositories.include", "target.repositories.include_patterns"},
 			},
 			{
 				// A change made outside Terraform shows in the plan.
@@ -539,22 +679,7 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 						p.body.Settings.BatchPullRequest = pointer(false)
 					})
 				},
-				Config: organizationPolicyConfig(srv, `
-  name        = "Drafts back on"
-  enforcement = "disabled"
-  target = {
-    repositories = {
-      include_patterns = ["engine"]
-    }
-    branches = {
-      include_patterns = ["~ALL"]
-      exclude_patterns = ["main"]
-    }
-  }
-  settings = {
-    batch_pull_request = true
-  }
-`),
+				Config:             organizationPolicyConfig(srv, organizationPolicyChanged),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 			},
@@ -575,6 +700,127 @@ func TestOrganizationMergeQueuePolicy(t *testing.T) {
 	})
 }
 
+const organizationPolicyByPatterns = `
+  name = "Batches without drafts"
+  target = {
+    repositories = {
+      include_patterns = ["~ALL"]
+      exclude_patterns = ["docs"]
+    }
+    branches = {
+      include_patterns = ["main", "release/*"]
+    }
+  }
+  settings = {
+    batch_pull_request = false
+  }
+`
+
+// The deprecated patterns keep writing, and a configuration moves off them
+// to the selection they make with no change planned.
+func TestMergeQueuePolicyDeprecatedPatterns(t *testing.T) {
+	api, srv := newFakeMergeQueuePoliciesAPI(t)
+	name := "mergify_organization_merge_queue_policy.test"
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		CheckDestroy:             checkNoPolicy(api),
+		Steps: []resource.TestStep{
+			{
+				Config: organizationPolicyConfig(srv, organizationPolicyByPatterns),
+				Check: resource.ComposeTestCheckFunc(
+					checkSentTarget(api, `"include_patterns":["~ALL"]`, `"exclude_patterns":["docs"]`),
+					resource.TestCheckResourceAttr(name, "target.repositories.mode", "all"),
+					resource.TestCheckTypeSetElemAttr(name, "target.repositories.exclude.*", "docs"),
+					resource.TestCheckResourceAttr(name, "target.branches.mode", "only"),
+					resource.TestCheckResourceAttr(name, "target.branches.include.#", "2"),
+					resource.TestCheckResourceAttr(name, "target.branches.exclude_patterns.#", "0"),
+				),
+			},
+			{
+				ResourceName:      name,
+				ImportState:       true,
+				ImportStateIdFunc: importID(name, "acme"),
+				ImportStateVerify: true,
+			},
+			{
+				Config: organizationPolicyConfig(srv, organizationPolicy),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionNoop)},
+				},
+			},
+			{
+				// Changed with the patterns, the policy is written with them.
+				Config: organizationPolicyConfig(srv, strings.Replace(organizationPolicyByPatterns, `exclude_patterns = ["docs"]`, `exclude_patterns = ["docs", "engine"]`, 1)),
+				Check: resource.ComposeTestCheckFunc(
+					checkSentTarget(api, `"exclude_patterns":["docs","engine"]`),
+					resource.TestCheckResourceAttr(name, "target.repositories.exclude.#", "2"),
+				),
+			},
+			{
+				// One selection on the patterns, the other one changed with
+				// its mode: each is sent as configured.
+				Config: organizationPolicyConfig(srv, `
+  name = "Batches without drafts"
+  target = {
+    repositories = {
+      include_patterns = ["~ALL"]
+      exclude_patterns = ["docs", "engine"]
+    }
+    branches = {
+      mode    = "only"
+      include = ["main"]
+    }
+  }
+  settings = {
+    batch_pull_request = false
+  }
+`),
+				Check: resource.ComposeTestCheckFunc(
+					checkSentTarget(api, `"include_patterns":["~ALL"]`, `"branches":{"mode":"only","include":["main"],"exclude":[]}`),
+					resource.TestCheckResourceAttr(name, "target.branches.include_patterns.0", "main"),
+				),
+			},
+		},
+	})
+}
+
+// A state 0.6.0 wrote, with the patterns, plans no change.
+func TestMergeQueuePolicyUpgrade(t *testing.T) {
+	api, srv := newFakeMergeQueuePoliciesAPI(t)
+	config := organizationPolicyConfig(srv, organizationPolicyByPatterns) + `
+resource "mergify_repository_merge_queue_policy" "test" {
+  owner      = "acme"
+  repository = "engine"
+  name       = "main without drafts"
+  target = {
+    branches = {
+      include_patterns = ["main"]
+    }
+  }
+  settings = {
+    batch_pull_request = false
+  }
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		CheckDestroy: checkNoPolicy(api),
+		Steps: []resource.TestStep{
+			{
+				ExternalProviders: v060,
+				Config:            config,
+				Check:             checkRequested(api, "POST /orgs/acme/repositories/engine/merge-queue/policies"),
+			},
+			{
+				ProtoV6ProviderFactories: testProviderFactories(),
+				Config:                   config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+}
+
 func repositoryPolicyConfig(srv *httptest.Server, repository, attributes string) string {
 	return providerConfig(srv) + fmt.Sprintf(`
 resource "mergify_repository_merge_queue_policy" "test" {
@@ -589,7 +835,8 @@ const repositoryPolicy = `
   name = "main without drafts"
   target = {
     branches = {
-      include_patterns = ["main"]
+      mode    = "only"
+      include = ["main"]
     }
   }
   settings = {
@@ -677,10 +924,11 @@ func TestRepositoryMergeQueuePolicy(t *testing.T) {
 
 func TestMergeQueuePolicyRefusals(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		setup  func(*fakeMergeQueuePoliciesAPI)
-		config string
-		want   string
+		name         string
+		setup        func(*fakeMergeQueuePoliciesAPI)
+		organization bool
+		config       string
+		want         string
 	}{
 		{
 			name:   "false not available",
@@ -698,11 +946,127 @@ func TestMergeQueuePolicyRefusals(t *testing.T) {
 			want: `Invalid merge queue policy target pattern.*~MAIN`,
 		},
 		{
+			name: "pattern in include",
+			config: `
+  name = "main"
+  target = { branches = { mode = "only", include = ["~ALL"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Invalid merge queue policy target pattern.*take no `~` pattern",
+		},
+		{
+			name:         "unknown repository",
+			organization: true,
+			config: `
+  name = "main"
+  target = {
+    repositories = { mode = "only", include = ["gone"] }
+    branches     = { mode = "all" }
+  }
+  settings = { batch_pull_request = false }
+`,
+			want: `Unknown repository in merge queue policy.*named gone`,
+		},
+		{
+			name:         "repository twice",
+			organization: true,
+			config: `
+  name = "main"
+  target = {
+    repositories = { include_patterns = ["engine", "Engine"] }
+    branches     = { mode = "all" }
+  }
+  settings = { batch_pull_request = false }
+`,
+			want: "Repository listed twice",
+		},
+		{
+			name: "default branch pattern",
+			config: `
+  name = "main"
+  target = { branches = { include_patterns = ["~DEFAULT_BRANCH"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "~DEFAULT_BRANCH in patterns.*name the\\s+branch",
+		},
+		{
+			name: "all with other patterns",
+			config: `
+  name = "main"
+  target = { branches = { include_patterns = ["~ALL", "main"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "~ALL with other patterns",
+		},
+		{
+			name: "all excluded",
+			config: `
+  name = "main"
+  target = { branches = { include_patterns = ["main"], exclude_patterns = ["~ALL"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "~ALL excluded.*enforcement",
+		},
+		{
+			name: "no mode",
+			config: `
+  name = "main"
+  target = { branches = { include = ["main"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Missing mode",
+		},
+		{
+			name: "mode and patterns",
+			config: `
+  name = "main"
+  target = { branches = { mode = "all", include_patterns = ["main"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Both mode and patterns",
+		},
+		{
+			name: "mode and exclude patterns",
+			config: `
+  name = "main"
+  target = { branches = { mode = "all", exclude_patterns = ["main"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Both mode and patterns",
+		},
+		{
+			name: "patterns and include",
+			config: `
+  name = "main"
+  target = { branches = { include_patterns = ["main"], exclude = ["dev"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Both patterns and include or exclude",
+		},
+		{
+			name: "only without include",
+			config: `
+  name = "main"
+  target = { branches = { mode = "only" } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Nothing included",
+		},
+		{
+			name: "all with include",
+			config: `
+  name = "main"
+  target = { branches = { mode = "all", include = ["main"] } }
+  settings = { batch_pull_request = false }
+`,
+			want: "Included with all",
+		},
+		{
 			name: "name taken",
 			setup: func(api *fakeMergeQueuePoliciesAPI) {
 				api.add("engine", MergeQueuePolicy{
 					Name:     "main without drafts",
-					Target:   MergeQueuePolicyTarget{Branches: MergeQueuePolicyPatterns{IncludePatterns: []string{"~ALL"}, ExcludePatterns: []string{}}},
+					Target:   MergeQueuePolicyTarget{Branches: MergeQueuePolicySelection{PolicySelection: selectAll}},
 					Settings: MergeQueuePolicySettings{BatchPullRequest: pointer(true)},
 				})
 			},
@@ -749,11 +1113,15 @@ func TestMergeQueuePolicyRefusals(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(api)
 			}
+			config := repositoryPolicyConfig(srv, "engine", tc.config)
+			if tc.organization {
+				config = organizationPolicyConfig(srv, tc.config)
+			}
 			resource.UnitTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: testProviderFactories(),
 				Steps: []resource.TestStep{
 					{
-						Config:      repositoryPolicyConfig(srv, "engine", tc.config),
+						Config:      config,
 						ExpectError: regexp.MustCompile("(?s)" + tc.want),
 					},
 				},
@@ -795,8 +1163,8 @@ resource "mergify_organization_merge_queue_policy" "no_drafts" {
   owner = "acme"
   name  = "No drafts on default branches"
   target = {
-    repositories = { include_patterns = ["~ALL"], exclude_patterns = ["docs"] }
-    branches     = { include_patterns = ["~DEFAULT_BRANCH", "release/*"] }
+    repositories = { mode = "all", exclude = ["docs"] }
+    branches     = { mode = "only", include = ["main", "release/*"] }
   }
   settings = { batch_pull_request = false }
 }
@@ -805,7 +1173,7 @@ resource "mergify_repository_merge_queue_policy" "release_drafts" {
   owner      = "acme"
   repository = "engine"
   name       = "Drafts on release branches"
-  target     = { branches = { include_patterns = ["release/*"] } }
+  target     = { branches = { mode = "only", include = ["release/*"] } }
   settings   = { batch_pull_request = true }
 }
 
@@ -852,7 +1220,11 @@ func TestMergeQueueBranchSettingsDataSource(t *testing.T) {
 					resource.TestCheckResourceAttrPair(main, "policies.0.id", organization, "id"),
 					resource.TestCheckResourceAttr(main, "policies.0.name", "No drafts on default branches"),
 					resource.TestCheckNoResourceAttr(main, "policies.0.repository"),
+					resource.TestCheckResourceAttr(main, "policies.0.target.repositories.mode", "all"),
+					resource.TestCheckTypeSetElemAttr(main, "policies.0.target.repositories.exclude.*", "docs"),
+					resource.TestCheckTypeSetElemAttr(main, "policies.0.target.repositories.include_patterns.*", "~ALL"),
 					resource.TestCheckTypeSetElemAttr(main, "policies.0.target.repositories.exclude_patterns.*", "docs"),
+					resource.TestCheckTypeSetElemAttr(main, "policies.0.target.branches.include.*", "release/*"),
 					resource.TestCheckResourceAttr(main, "policies.0.settings.batch_pull_request", "false"),
 
 					// The policies disagree: the safest value, a draft, wins.
@@ -870,4 +1242,37 @@ func TestMergeQueueBranchSettingsDataSource(t *testing.T) {
 			},
 		},
 	})
+}
+
+// A state 0.6.0 wrote holds no mode: until a refresh reads it, the plan
+// leaves the selection unknown rather than null.
+func TestSelectionPlanOfAnUnrefreshedState(t *testing.T) {
+	ctx := t.Context()
+	patterns := types.SetValueMust(types.StringType, []attr.Value{types.StringValue("main")})
+	config := types.ObjectValueMust(mergeQueuePolicySelectionType.AttrTypes, map[string]attr.Value{
+		"mode":             types.StringNull(),
+		"include":          types.SetNull(types.StringType),
+		"exclude":          types.SetNull(types.StringType),
+		"include_patterns": patterns,
+		"exclude_patterns": types.SetNull(types.StringType),
+	})
+	state := types.ObjectValueMust(mergeQueuePolicySelectionType.AttrTypes, map[string]attr.Value{
+		"mode":             types.StringNull(),
+		"include":          types.SetNull(types.StringType),
+		"exclude":          types.SetNull(types.StringType),
+		"include_patterns": patterns,
+		"exclude_patterns": emptyStringSet,
+	})
+	var resp planmodifier.ObjectResponse
+	selectionPlan{}.PlanModifyObject(ctx, planmodifier.ObjectRequest{ConfigValue: config, StateValue: state, PlanValue: config}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	planned := resp.PlanValue.Attributes()
+	if !planned["mode"].IsUnknown() || !planned["include"].IsUnknown() || !planned["exclude"].IsUnknown() {
+		t.Errorf("got %v, want mode, include and exclude unknown", resp.PlanValue)
+	}
+	if !planned["exclude_patterns"].Equal(emptyStringSet) {
+		t.Errorf("exclude_patterns: got %v, want none", planned["exclude_patterns"])
+	}
 }

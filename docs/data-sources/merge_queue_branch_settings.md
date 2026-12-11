@@ -80,7 +80,13 @@ Read-Only:
 - `repository` (String) The repository holding the policy; null for an
   organization's policy.
 - `target` (Attributes) What the policy applies to: `repositories` (null
-  for a repository's policy) and `branches`, each with
-  `include_patterns` and `exclude_patterns` (Set of String).
+  for a repository's policy) and `branches`, each with `mode` (String),
+  `all` or `only`, and `include` and `exclude` (Set of String), the
+  names or glob patterns it selects and those it never selects. `include`
+  is empty with `all`, and when the target selects nothing. Each also has
+  `include_patterns` and `exclude_patterns` (Set of String, Deprecated),
+  the patterns the selection makes: `~ALL` included for `all`, `~ALL`
+  excluded when the target selects nothing. Mergify serves them until
+  2028-06-30.
 - `settings` (Attributes) The merge queue settings the policy sets:
   `batch_pull_request` (Boolean), null when the policy leaves it alone.

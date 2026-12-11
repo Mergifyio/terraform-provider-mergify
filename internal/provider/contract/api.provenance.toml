@@ -1,10 +1,10 @@
 # contract/api.json: the operations below, cut by tools/pin-api-contract from
 # `file`, the document Mergify released for that API version, which is never
 # rewritten. List an operation here to call it, then copy again.
-file = "api-public-2026-11-20.13.json"
+file = "api-public-2026-11-20.22.json"
 # sha256 of `file`, and of the copy.
-source = "148767d1717c46c9d1b78b108824f73bef1fc918655ba038338e64cd38935f2b"
-copy = "89d3711f2b705d5d56e6faeb410baef7c968f7120b85ca557d2cbf3fb741f6be"
+source = "dac5477c4d38cb8082f8ce736de2754d6588c7257b3b20af52419eec71de5e12"
+copy = "3d080e01938b37e70b51f439b9e4fd864963b8317ee2ff9da3df5dfb3f80eb17"
 operations = [
     "POST /ci/{owner}/oidc/trust-policies",
     "GET /ci/{owner}/oidc/trust-policies/{trust_policy_id}",
