@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -23,16 +24,28 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*OIDCTrustPolicyResource)(nil)
-	_ resource.ResourceWithConfigure   = (*OIDCTrustPolicyResource)(nil)
-	_ resource.ResourceWithImportState = (*OIDCTrustPolicyResource)(nil)
+	_ resource.Resource                   = (*OIDCTrustPolicyResource)(nil)
+	_ resource.ResourceWithConfigure      = (*OIDCTrustPolicyResource)(nil)
+	_ resource.ResourceWithImportState    = (*OIDCTrustPolicyResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*OIDCTrustPolicyResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*OIDCTrustPolicyResource)(nil)
 )
 
 const oidcTrustPolicyDescription = "Manage an OIDC trust policy of an organization: which GitHub Actions jobs get a " +
 	"Mergify OIDC CI token from their ID token, and what that token may do on the job's repository. " +
-	"A job gets a token when one policy of its organization matches it, and a policy matches when each of its " +
-	"lines does: repositories, events, workflows and environments. Policies only allow: there is no order and no " +
-	"deny, so a strict policy cannot hold back what a broad one allows."
+	"A job gets a token when one active policy of its organization matches it, and a policy matches when each of " +
+	"its lines does: the repositories and base branches of its target, and the events, workflows and environments " +
+	"of the job. Policies only allow: there is no order and no deny, so a strict policy cannot hold back what a " +
+	"broad one allows."
+
+const oidcBranchesDescription = "The base branches whose jobs the policy matches: the branch a push updates or a " +
+	"run is started on, the base branch of a pull request, the branch a GitHub merge queue group merges into. " +
+	"A job of a tag, on no branch, is matched by `all` alone. A job of a `pull_request` event runs the code of " +
+	"the pull request's head: anyone who can push a branch to the repository gets the token of a policy allowing " +
+	"that event, whatever its base branches. Defaults to every branch."
+
+const repositoriesDeprecation = "Use `target`, which names the repositories, and holds base branches, glob " +
+	"patterns and a disabled `enforcement`. `repositories` writes through API routes Mergify serves until 2028-06-30."
 
 const githubActionsProvider = "github_actions"
 
@@ -54,6 +67,18 @@ var permissionLevels = []string{"read", "write"}
 // ciOnlyPermissions is what a policy grants unless told otherwise, and all
 // that an application key may make it grant.
 var ciOnlyPermissions = map[string]string{"ci_reporting": "write"}
+
+var oidcRepositoriesType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"mode":         types.StringType,
+	"include":      types.SetType{ElemType: types.StringType},
+	"exclude":      types.SetType{ElemType: types.StringType},
+	"visibilities": types.SetType{ElemType: types.StringType},
+}}
+
+var oidcTargetType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"repositories": oidcRepositoriesType,
+	"branches":     policySelectionType,
+}}
 
 var trustPolicyRepositoriesType = types.ObjectType{AttrTypes: map[string]attr.Type{
 	"mode":         types.StringType,
@@ -77,9 +102,21 @@ type oidcTrustPolicyModel struct {
 	ID            types.String `tfsdk:"id"`
 	Owner         types.String `tfsdk:"owner"`
 	Name          types.String `tfsdk:"name"`
+	Enforcement   types.String `tfsdk:"enforcement"`
+	Target        types.Object `tfsdk:"target"`
 	Repositories  types.Object `tfsdk:"repositories"`
 	GitHubActions types.Object `tfsdk:"github_actions"`
 	Permissions   types.Map    `tfsdk:"permissions"`
+}
+
+type oidcTargetModel struct {
+	Repositories types.Object `tfsdk:"repositories"`
+	Branches     types.Object `tfsdk:"branches"`
+}
+
+type oidcRepositoriesModel struct {
+	policySelectionModel
+	Visibilities types.Set `tfsdk:"visibilities"`
 }
 
 type trustPolicyRepositoriesModel struct {
@@ -100,6 +137,26 @@ type trustPolicyWorkflowModel struct {
 	Ref          types.String `tfsdk:"ref"`
 }
 
+var allOIDCRepositories = types.ObjectValueMust(oidcRepositoriesType.AttrTypes, map[string]attr.Value{
+	"mode":         types.StringValue("all"),
+	"include":      emptyStringSet,
+	"exclude":      emptyStringSet,
+	"visibilities": types.SetNull(types.StringType),
+})
+
+var allBranches = types.ObjectValueMust(policySelectionType.AttrTypes, map[string]attr.Value{
+	"mode":    types.StringValue("all"),
+	"include": emptyStringSet,
+	"exclude": emptyStringSet,
+})
+
+// allOIDCTarget is the target of a policy whose configuration sets none:
+// every repository and every branch.
+var allOIDCTarget = types.ObjectValueMust(oidcTargetType.AttrTypes, map[string]attr.Value{
+	"repositories": allOIDCRepositories,
+	"branches":     allBranches,
+})
+
 type OIDCTrustPolicyResource struct {
 	client *Client
 }
@@ -113,6 +170,19 @@ func (r *OIDCTrustPolicyResource) Metadata(_ context.Context, req resource.Metad
 }
 
 func (r *OIDCTrustPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	repositoryAttributes := selectionAttributes("repository names or glob patterns matching them, as the `*=` condition operator reads them (`app-*`)",
+		repositoriesOnce{})
+	repositoryAttributes["visibilities"] = schema.SetAttribute{
+		Optional:    true,
+		ElementType: types.StringType,
+		Description: "On top of the rest, only the repositories of these visibilities, `public`, `internal` or `private`: " +
+			"matched against the visibility the job's ID token gives its repository when the job runs, so a job whose " +
+			"ID token gives none is not matched. Defaults to any.",
+		Validators: []validator.Set{
+			setNotEmpty{"List at least one visibility, or leave `visibilities` out for any."},
+			setOfOneOf(repositoryVisibilities),
+		},
+	}
 	resp.Schema = schema.Schema{
 		Description: oidcTrustPolicyDescription,
 		Attributes: map[string]schema.Attribute{
@@ -128,16 +198,45 @@ func (r *OIDCTrustPolicyResource) Schema(_ context.Context, _ resource.SchemaReq
 				Required:    true,
 				Description: "The policy's name, unique among the organization's trust policies.",
 			},
-			"repositories": schema.SingleNestedAttribute{
+			"enforcement": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     stringdefault.StaticString("active"),
+				Description: "`active` applies the policy; `disabled` keeps it listed without allowing any job. Defaults to `active`.",
+				Validators:  []validator.String{stringOneOf(enforcements)},
+			},
+			"target": schema.SingleNestedAttribute{
 				Optional: true,
 				Computed: true,
-				Default: objectdefault.StaticValue(types.ObjectValueMust(trustPolicyRepositoriesType.AttrTypes, map[string]attr.Value{
-					"mode":         types.StringValue("all"),
-					"ids":          types.SetNull(types.Int64Type),
-					"visibilities": types.SetNull(types.StringType),
-				})),
-				Description: "The repositories whose jobs the policy matches. Defaults to every repository Mergify's GitHub App can access, new ones included.",
-				Validators:  []validator.Object{repositoriesForMode{}},
+				Default:  objectdefault.StaticValue(allOIDCTarget),
+				Description: "The repositories and the base branches whose jobs the policy matches. Defaults to every " +
+					"repository Mergify's GitHub App can access and every branch, new ones included.",
+				Attributes: map[string]schema.Attribute{
+					"repositories": schema.SingleNestedAttribute{
+						Optional: true,
+						Computed: true,
+						Default:  objectdefault.StaticValue(allOIDCRepositories),
+						Description: "The repositories whose jobs the policy matches. " + repositoryNamesDescription +
+							" Defaults to every repository Mergify's GitHub App can access, new ones included.",
+						Validators: []validator.Object{selectionForMode{}},
+						Attributes: repositoryAttributes,
+					},
+					"branches": schema.SingleNestedAttribute{
+						Optional:    true,
+						Computed:    true,
+						Default:     objectdefault.StaticValue(allBranches),
+						Description: oidcBranchesDescription,
+						Validators:  []validator.Object{selectionForMode{}},
+						Attributes:  selectionAttributes("branch " + globDescription),
+					},
+				},
+			},
+			"repositories": schema.SingleNestedAttribute{
+				Optional:           true,
+				Computed:           true,
+				DeprecationMessage: repositoriesDeprecation,
+				Description:        "Deprecated: " + repositoriesDeprecation + " The repositories whose jobs the policy matches, by id.",
+				Validators:         []validator.Object{repositoriesForMode{}},
 				Attributes: map[string]schema.Attribute{
 					"mode": schema.StringAttribute{
 						Required: true,
@@ -166,8 +265,8 @@ func (r *OIDCTrustPolicyResource) Schema(_ context.Context, _ resource.SchemaReq
 			},
 			"github_actions": schema.SingleNestedAttribute{
 				Required: true,
-				Description: "What the policy matches of a GitHub Actions job, besides its repository: its events, " +
-					"workflows and environments. `{}` matches the jobs started by the CI events, running any workflow, in any environment.",
+				Description: "What the policy matches of a GitHub Actions job, besides its repository and base branch: its " +
+					"events, workflows and environments. `{}` matches the jobs started by the CI events, running any workflow, in any environment.",
 				Attributes: map[string]schema.Attribute{
 					"events": schema.SetAttribute{
 						Optional:    true,
@@ -249,13 +348,74 @@ func (r *OIDCTrustPolicyResource) Configure(_ context.Context, req resource.Conf
 	r.client = client
 }
 
-// policy reads the policy the plan describes.
-func (m oidcTrustPolicyModel) policy(ctx context.Context, diags *diag.Diagnostics) TrustPolicy {
-	var repositories trustPolicyRepositoriesModel
-	diags.Append(m.Repositories.As(ctx, &repositories, basetypes.ObjectAsOptions{})...)
+// ValidateConfig refuses the deprecated `repositories` beside `target`, and
+// with a disabled policy, which its routes cannot write.
+func (r *OIDCTrustPolicyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var target, repositories types.Object
+	var enforcement types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("target"), &target)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("repositories"), &repositories)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("enforcement"), &enforcement)...)
+	if repositories.IsNull() {
+		return
+	}
+	if !target.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("repositories"), "Both target and repositories",
+			"`target` replaces the deprecated `repositories`: move the repositories to `target.repositories`.")
+	}
+	if enforcement.ValueString() == "disabled" {
+		resp.Diagnostics.AddAttributeError(path.Root("enforcement"), "Disabled with repositories",
+			"The deprecated `repositories` writes only active policies: move the repositories to `target` to disable the policy.")
+	}
+}
+
+// ModifyPlan plans the target of a configuration on the deprecated
+// `repositories`, and keeps that attribute out of the state of one that
+// leaves it out.
+//
+// A configuration on `repositories` gets its target from the policy written:
+// planned unknown, but when `repositories` does not change. One leaving
+// `repositories` out keeps it in the state while the plan changes nothing
+// else, so that a configuration moving to `target` the repositories it
+// named, or one written for a release that defaulted `repositories`, plans
+// no change.
+func (r *OIDCTrustPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var configTarget, configRepositories types.Object
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("target"), &configTarget)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("repositories"), &configRepositories)...)
+	stateTarget := types.ObjectNull(oidcTargetType.AttrTypes)
+	stateRepositories := types.ObjectNull(trustPolicyRepositoriesType.AttrTypes)
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("target"), &stateTarget)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("repositories"), &stateRepositories)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	switch {
+	case !configTarget.IsNull() || configRepositories.IsNull():
+	case configRepositories.Equal(stateRepositories):
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("target"), stateTarget)...)
+	default:
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("target"), types.ObjectUnknown(oidcTargetType.AttrTypes))...)
+	}
+	if !configRepositories.IsNull() {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("repositories"), stateRepositories)...)
+	if !resp.Plan.Raw.Equal(req.State.Raw) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("repositories"), types.ObjectNull(trustPolicyRepositoriesType.AttrTypes))...)
+	}
+}
+
+// conditions reads the lines of the job the plan describes.
+func (m oidcTrustPolicyModel) conditions(ctx context.Context, diags *diag.Diagnostics) GitHubActionsConditions {
 	var lines githubActionsModel
 	diags.Append(m.GitHubActions.As(ctx, &lines, basetypes.ObjectAsOptions{})...)
-
 	events := setToStrings(ctx, lines.Events, diags)
 	if slices.Equal(events, []string{anyEvent}) {
 		events = nil
@@ -268,9 +428,50 @@ func (m oidcTrustPolicyModel) policy(ctx context.Context, diags *diag.Diagnostic
 			Ref:          w.Ref.ValueStringPointer(),
 		})
 	}
+	return GitHubActionsConditions{
+		Events:       events,
+		Workflows:    workflows,
+		Environments: setToStrings(ctx, lines.Environments, diags),
+	}
+}
+
+func (m oidcTrustPolicyModel) permissions(ctx context.Context, diags *diag.Diagnostics) map[string]string {
 	permissions := map[string]string{}
 	diags.Append(m.Permissions.ElementsAs(ctx, &permissions, false)...)
+	return permissions
+}
 
+// policy reads the policy the plan describes.
+func (m oidcTrustPolicyModel) policy(ctx context.Context, diags *diag.Diagnostics) OIDCPolicy {
+	var target oidcTargetModel
+	diags.Append(m.Target.As(ctx, &target, basetypes.ObjectAsOptions{})...)
+	var repositories oidcRepositoriesModel
+	diags.Append(target.Repositories.As(ctx, &repositories, basetypes.ObjectAsOptions{})...)
+	var branches policySelectionModel
+	diags.Append(target.Branches.As(ctx, &branches, basetypes.ObjectAsOptions{})...)
+	return OIDCPolicy{
+		Name:        m.Name.ValueString(),
+		Enforcement: m.Enforcement.ValueString(),
+		Target: OIDCPolicyTarget{
+			Repositories: OIDCPolicyRepositories{
+				PolicySelection: repositories.selection(ctx, diags),
+				Visibilities:    setToStrings(ctx, repositories.Visibilities, diags),
+			},
+			Branches: branches.selection(ctx, diags),
+		},
+		Settings: OIDCPolicySettings{
+			Provider:    githubActionsProvider,
+			Conditions:  m.conditions(ctx, diags),
+			Permissions: m.permissions(ctx, diags),
+		},
+	}
+}
+
+// trustPolicy reads the policy the plan describes with the deprecated
+// `repositories`, as its routes take it.
+func (m oidcTrustPolicyModel) trustPolicy(ctx context.Context, diags *diag.Diagnostics) TrustPolicy {
+	var repositories trustPolicyRepositoriesModel
+	diags.Append(m.Repositories.As(ctx, &repositories, basetypes.ObjectAsOptions{})...)
 	return TrustPolicy{
 		Name:     m.Name.ValueString(),
 		Provider: githubActionsProvider,
@@ -279,29 +480,48 @@ func (m oidcTrustPolicyModel) policy(ctx context.Context, diags *diag.Diagnostic
 			IDs:          setElements[int64](ctx, repositories.IDs, diags),
 			Visibilities: setToStrings(ctx, repositories.Visibilities, diags),
 		},
-		Conditions: GitHubActionsConditions{
-			Events:       events,
-			Workflows:    workflows,
-			Environments: setToStrings(ctx, lines.Environments, diags),
-		},
-		Permissions: permissions,
+		Conditions:  m.conditions(ctx, diags),
+		Permissions: m.permissions(ctx, diags),
 	}
 }
 
-// trustPolicyState is the state of the policy the API answered.
-func trustPolicyState(ctx context.Context, owner string, policy *TrustPolicy, diags *diag.Diagnostics) oidcTrustPolicyModel {
-	if policy.Provider != githubActionsProvider {
-		diags.AddError("Trust policy of another provider",
-			"The policy trusts the jobs of `"+policy.Provider+"`, which this release of terraform-provider-mergify does not know: "+howToUpgrade)
+// oidcTargetValue is the target the API answered, each repository spelled as
+// known, the target of the plan or of the state, spells it.
+func oidcTargetValue(ctx context.Context, target OIDCPolicyTarget, known types.Object, diags *diag.Diagnostics) types.Object {
+	var names []string
+	if !known.IsNull() && !known.IsUnknown() {
+		repositories, _ := known.Attributes()["repositories"].(types.Object)
+		names = selectedNames(ctx, repositories, diags, "include", "exclude")
 	}
-	repositories, d := types.ObjectValueFrom(ctx, trustPolicyRepositoriesType.AttrTypes, trustPolicyRepositoriesModel{
-		Mode:         types.StringValue(policy.Repositories.Mode),
-		IDs:          setFrom(ctx, types.Int64Type, policy.Repositories.IDs, diags),
-		Visibilities: setFrom(ctx, types.StringType, policy.Repositories.Visibilities, diags),
+	repositories, d := types.ObjectValueFrom(ctx, oidcRepositoriesType.AttrTypes, oidcRepositoriesModel{
+		policySelectionModel: selectionModel(ctx, target.Repositories.PolicySelection, names, diags),
+		Visibilities:         setFrom(ctx, types.StringType, target.Repositories.Visibilities, diags),
 	})
 	diags.Append(d...)
+	value, d := types.ObjectValue(oidcTargetType.AttrTypes, map[string]attr.Value{
+		"repositories": repositories,
+		"branches":     selectionValue(ctx, target.Branches, diags),
+	})
+	diags.Append(d...)
+	return value
+}
 
-	conditions := policy.Conditions
+func trustPolicyRepositoriesValue(ctx context.Context, repositories TrustPolicyRepositories, diags *diag.Diagnostics) types.Object {
+	value, d := types.ObjectValueFrom(ctx, trustPolicyRepositoriesType.AttrTypes, trustPolicyRepositoriesModel{
+		Mode:         types.StringValue(repositories.Mode),
+		IDs:          setFrom(ctx, types.Int64Type, repositories.IDs, diags),
+		Visibilities: setFrom(ctx, types.StringType, repositories.Visibilities, diags),
+	})
+	diags.Append(d...)
+	return value
+}
+
+// withSettings is m with the settings of a policy the API answered.
+func (m oidcTrustPolicyModel) withSettings(ctx context.Context, provider string, conditions GitHubActionsConditions, permissions map[string]string, diags *diag.Diagnostics) oidcTrustPolicyModel {
+	if provider != githubActionsProvider {
+		diags.AddError("Trust policy of another provider",
+			"The policy trusts the jobs of `"+provider+"`, which this release of terraform-provider-mergify does not know: "+howToUpgrade)
+	}
 	events := []string(conditions.Events)
 	if events == nil {
 		events = []string{anyEvent}
@@ -320,19 +540,48 @@ func trustPolicyState(ctx context.Context, owner string, policy *TrustPolicy, di
 		Environments: setFrom(ctx, types.StringType, conditions.Environments, diags),
 	})
 	diags.Append(d...)
-
-	permissions := policy.Permissions
 	if permissions == nil {
+		// The answer of the deprecated routes may leave permissions out:
+		// CI reporting alone.
 		permissions = ciOnlyPermissions
 	}
-	return oidcTrustPolicyModel{
-		ID:            types.StringValue(strings.ToLower(policy.ID)),
-		Owner:         types.StringValue(owner),
-		Name:          types.StringValue(policy.Name),
-		Repositories:  repositories,
-		GitHubActions: githubActions,
-		Permissions:   stringMap(permissions),
+	m.GitHubActions = githubActions
+	m.Permissions = stringMap(permissions)
+	return m
+}
+
+// oidcPolicyState is the state of the policy the API answered: its
+// repositories spelled as known spells them, and repositories as the
+// deprecated attribute.
+func oidcPolicyState(ctx context.Context, owner string, policy *OIDCPolicy, known, repositories types.Object, diags *diag.Diagnostics) oidcTrustPolicyModel {
+	state := oidcTrustPolicyModel{
+		ID:           types.StringValue(strings.ToLower(policy.ID)),
+		Owner:        types.StringValue(owner),
+		Name:         types.StringValue(policy.Name),
+		Enforcement:  types.StringValue(policy.Enforcement),
+		Target:       oidcTargetValue(ctx, policy.Target, known, diags),
+		Repositories: repositories,
 	}
+	return state.withSettings(ctx, policy.Settings.Provider, policy.Settings.Conditions, policy.Settings.Permissions, diags)
+}
+
+// trustPolicyState is the state of the policy the deprecated routes
+// answered to a write of plan: its target is the planned one, null when that
+// is unknown, which the next read sets.
+func trustPolicyState(ctx context.Context, plan oidcTrustPolicyModel, policy *TrustPolicy, diags *diag.Diagnostics) oidcTrustPolicyModel {
+	target := plan.Target
+	if target.IsUnknown() {
+		target = types.ObjectNull(oidcTargetType.AttrTypes)
+	}
+	state := oidcTrustPolicyModel{
+		ID:           types.StringValue(strings.ToLower(policy.ID)),
+		Owner:        plan.Owner,
+		Name:         types.StringValue(policy.Name),
+		Enforcement:  plan.Enforcement,
+		Target:       target,
+		Repositories: trustPolicyRepositoriesValue(ctx, policy.Repositories, diags),
+	}
+	return state.withSettings(ctx, policy.Provider, policy.Conditions, policy.Permissions, diags)
 }
 
 func addTrustPolicyError(diags *diag.Diagnostics, action string, err error) {
@@ -348,14 +597,62 @@ func addTrustPolicyError(diags *diag.Diagnostics, action string, err error) {
 		// What the policy grants already refuses a key any change, a
 		// deletion too.
 		diags.AddError("Trust policy permissions refused", detail)
+	case "CI_TRUST_POLICY_SHAPE_UNSUPPORTED":
+		diags.AddAttributeError(path.Root("repositories"), "Trust policy beyond the deprecated repositories",
+			detail+" Replace the deprecated `repositories` with `target`, which writes every policy.")
 	default:
-		if refusesField(err, "permissions") {
-			diags.AddAttributeError(path.Root("permissions"), "Permissions unknown to this Mergify",
-				"This Mergify predates trust policy permissions: its policies grant CI Reporting alone. Leave `permissions` out, or upgrade Mergify.")
-			return
-		}
 		diags.AddError("Mergify API error "+action+" trust policy", err.Error())
 	}
+}
+
+// write creates the policy the plan describes, or updates the one of id,
+// through the routes its configuration takes, and returns its state.
+func (r *OIDCTrustPolicyResource) write(ctx context.Context, plan oidcTrustPolicyModel, id string, diags *diag.Diagnostics) (oidcTrustPolicyModel, bool) {
+	owner, action := plan.Owner.ValueString(), "creating"
+	if id != "" {
+		action = "updating"
+	}
+	if !plan.Repositories.IsNull() {
+		policy := plan.trustPolicy(ctx, diags)
+		if diags.HasError() {
+			return plan, false
+		}
+		var written *TrustPolicy
+		var err error
+		if id == "" {
+			written, err = r.client.CreateTrustPolicy(ctx, owner, policy)
+		} else {
+			written, err = r.client.UpdateTrustPolicy(ctx, owner, id, policy)
+		}
+		if err != nil {
+			addTrustPolicyError(diags, action, err)
+			return plan, false
+		}
+		return trustPolicyState(ctx, plan, written, diags), hasID(written.ID, diags)
+	}
+	policy := plan.policy(ctx, diags)
+	if diags.HasError() {
+		return plan, false
+	}
+	var written *OIDCPolicy
+	var err error
+	if id == "" {
+		written, err = r.client.CreateOIDCPolicy(ctx, owner, policy)
+	} else {
+		written, err = r.client.UpdateOIDCPolicy(ctx, owner, id, policy)
+	}
+	if err != nil {
+		addTrustPolicyError(diags, action, err)
+		return plan, false
+	}
+	return oidcPolicyState(ctx, owner, written, plan.Target, plan.Repositories, diags), hasID(written.ID, diags)
+}
+
+func hasID(id string, diags *diag.Diagnostics) bool {
+	if id == "" {
+		diags.AddError("Mergify API error writing trust policy", "The API did not return the id of the policy.")
+	}
+	return id != ""
 }
 
 func (r *OIDCTrustPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -365,37 +662,35 @@ func (r *OIDCTrustPolicyResource) Create(ctx context.Context, req resource.Creat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	policy := plan.policy(ctx, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
+	if state, ok := r.write(ctx, plan, "", &resp.Diagnostics); ok {
+		resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 	}
-	// Left out, the policy grants CI reporting alone: a Mergify that
-	// predates permissions refuses the field.
-	if maps.Equal(policy.Permissions, ciOnlyPermissions) {
-		policy.Permissions = nil
-	}
+}
 
-	created, err := r.client.CreateTrustPolicy(ctx, plan.Owner.ValueString(), policy)
-	if err != nil {
-		addTrustPolicyError(&resp.Diagnostics, "creating", err)
-		return
+// shownWithoutIDs is the deprecated `repositories` of a policy its routes
+// show without naming a repository, false for another.
+func shownWithoutIDs(policy *OIDCPolicy) (TrustPolicyRepositories, bool) {
+	repositories := policy.Target.Repositories
+	if policy.Enforcement != "active" || policy.Target.Branches.Mode != "all" || len(policy.Target.Branches.Exclude) > 0 ||
+		repositories.Mode != "all" || len(repositories.Exclude) > 0 {
+		return TrustPolicyRepositories{}, false
 	}
-	if created.ID == "" {
-		resp.Diagnostics.AddError("Mergify API error creating trust policy", "The API did not return the id of the created policy.")
-		return
+	if repositories.Visibilities != nil {
+		return TrustPolicyRepositories{Mode: "visibility", Visibilities: repositories.Visibilities}, true
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, trustPolicyState(ctx, plan.Owner.ValueString(), created, &resp.Diagnostics))...)
+	return TrustPolicyRepositories{Mode: "all"}, true
 }
 
 func (r *OIDCTrustPolicyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer r.client.warnOfSunset(&resp.Diagnostics)
-	owner := getString(ctx, req.State, "owner", &resp.Diagnostics)
-	id := getString(ctx, req.State, "id", &resp.Diagnostics)
+	var state oidcTrustPolicyModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	owner, id := state.Owner.ValueString(), state.ID.ValueString()
 
-	policy, err := r.client.GetTrustPolicy(ctx, owner, id)
+	policy, err := r.client.GetOIDCPolicy(ctx, owner, id)
 	if err != nil {
 		if IsNotFound(err) {
 			// The policy or its organization is gone.
@@ -405,7 +700,32 @@ func (r *OIDCTrustPolicyResource) Read(ctx context.Context, req resource.ReadReq
 		addTrustPolicyError(&resp.Diagnostics, "reading", err)
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, trustPolicyState(ctx, owner, policy, &resp.Diagnostics))...)
+
+	// The deprecated attribute is read only for a state holding it, through
+	// its routes only for the repositories they name by id.
+	repositories := types.ObjectNull(trustPolicyRepositoriesType.AttrTypes)
+	if !state.Repositories.IsNull() {
+		shown, ok := shownWithoutIDs(policy)
+		if !ok {
+			legacy, err := r.client.GetTrustPolicy(ctx, owner, id)
+			switch code, _ := APIErrorCode(err); {
+			case err == nil:
+				shown, ok = legacy.Repositories, true
+			case code == "CI_TRUST_POLICY_SHAPE_UNSUPPORTED" || IsNotFound(err):
+				// Changed outside Terraform past what the attribute holds,
+				// or its routes are gone: the plan shows it gone.
+			default:
+				// The policy is read: a configuration that left the
+				// attribute must not fail on its routes.
+				repositories = state.Repositories
+				resp.Diagnostics.AddWarning("Deprecated repositories not refreshed", err.Error())
+			}
+		}
+		if ok {
+			repositories = trustPolicyRepositoriesValue(ctx, shown, &resp.Diagnostics)
+		}
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, oidcPolicyState(ctx, owner, policy, state.Target, repositories, &resp.Diagnostics))...)
 }
 
 func (r *OIDCTrustPolicyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -416,25 +736,9 @@ func (r *OIDCTrustPolicyResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	policy := plan.policy(ctx, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
+	if state, ok := r.write(ctx, plan, id, &resp.Diagnostics); ok {
+		resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 	}
-
-	// Permissions are sent whatever the policy granted when planned, so that
-	// it grants what the plan says. A Mergify that predates them refuses the
-	// field: it is sent the rest when the plan grants CI reporting alone, all
-	// its policies grant.
-	updated, err := r.client.UpdateTrustPolicy(ctx, plan.Owner.ValueString(), id, policy)
-	if refusesField(err, "permissions") && maps.Equal(policy.Permissions, ciOnlyPermissions) {
-		policy.Permissions = nil
-		updated, err = r.client.UpdateTrustPolicy(ctx, plan.Owner.ValueString(), id, policy)
-	}
-	if err != nil {
-		addTrustPolicyError(&resp.Diagnostics, "updating", err)
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, trustPolicyState(ctx, plan.Owner.ValueString(), updated, &resp.Diagnostics))...)
 }
 
 func (r *OIDCTrustPolicyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -445,7 +749,7 @@ func (r *OIDCTrustPolicyResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
-	if err := r.client.DeleteTrustPolicy(ctx, owner, id); err != nil && !IsNotFound(err) {
+	if err := r.client.DeleteOIDCPolicy(ctx, owner, id); err != nil && !IsNotFound(err) {
 		addTrustPolicyError(&resp.Diagnostics, "deleting", err)
 	}
 }

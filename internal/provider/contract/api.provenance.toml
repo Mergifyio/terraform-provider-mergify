@@ -4,10 +4,9 @@
 file = "api-public-2026-11-20.13.json"
 # sha256 of `file`, and of the copy.
 source = "148767d1717c46c9d1b78b108824f73bef1fc918655ba038338e64cd38935f2b"
-copy = "5a201b0e5ca271e085cbb31d8abb54b7470458c4b224aba1a2ddb4c385d169cb"
+copy = "89d3711f2b705d5d56e6faeb410baef7c968f7120b85ca557d2cbf3fb741f6be"
 operations = [
     "POST /ci/{owner}/oidc/trust-policies",
-    "DELETE /ci/{owner}/oidc/trust-policies/{trust_policy_id}",
     "GET /ci/{owner}/oidc/trust-policies/{trust_policy_id}",
     "PATCH /ci/{owner}/oidc/trust-policies/{trust_policy_id}",
     "GET /default_products/{owner}",
@@ -20,6 +19,10 @@ operations = [
     "DELETE /orgs/{owner}/merge-queue/policies/{policy_id}",
     "GET /orgs/{owner}/merge-queue/policies/{policy_id}",
     "PATCH /orgs/{owner}/merge-queue/policies/{policy_id}",
+    "POST /orgs/{owner}/oidc/policies",
+    "DELETE /orgs/{owner}/oidc/policies/{policy_id}",
+    "GET /orgs/{owner}/oidc/policies/{policy_id}",
+    "PATCH /orgs/{owner}/oidc/policies/{policy_id}",
     "GET /orgs/{owner}/repositories",
     "GET /orgs/{owner}/repositories/{repository}/merge-queue/branches/{branch_name}/settings",
     "POST /orgs/{owner}/repositories/{repository}/merge-queue/policies",
