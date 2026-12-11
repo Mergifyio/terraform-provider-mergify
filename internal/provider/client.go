@@ -706,42 +706,18 @@ type GitHubActionsConditions struct {
 	Environments TrustPolicyLine[string]              `json:"environments"`
 }
 
-// TrustPolicy is an OIDC trust policy of an organization: which CI jobs get
-// a Mergify OIDC CI token from their ID token, and what that token may do.
+// TrustPolicy is an OIDC trust policy as the deprecated
+// `/ci/{owner}/oidc/trust-policies` routes shape it, which hold only an
+// active policy, on every base branch, of the repositories named by id, of a
+// visibility, or all of them. The deprecated `repositories` attribute of
+// `mergify_oidc_trust_policy` writes through them until Mergify removes them.
 type TrustPolicy struct {
 	ID           string                  `json:"id,omitempty"`
 	Name         string                  `json:"name"`
 	Provider     string                  `json:"provider"`
 	Repositories TrustPolicyRepositories `json:"repositories"`
 	Conditions   GitHubActionsConditions `json:"conditions"`
-	// The level the token gets on each resource. nil leaves the field out of
-	// a request, and is what a Mergify that predates it answers: CI reporting
-	// alone, all such a Mergify grants.
-	Permissions map[string]string `json:"permissions,omitempty"`
-}
-
-// refusesField tells whether err is the API refusing field of a request's
-// body, as a Mergify that predates the field does.
-func refusesField(err error, field string) bool {
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
-		return false
-	}
-	var body struct {
-		Detail []struct {
-			Type string `json:"type"`
-			Loc  []any  `json:"loc"`
-		} `json:"detail"`
-	}
-	if json.Unmarshal([]byte(apiErr.Body), &body) != nil {
-		return false
-	}
-	for _, e := range body.Detail {
-		if e.Type == "extra_forbidden" && slices.Equal(e.Loc, []any{"body", field}) {
-			return true
-		}
-	}
-	return false
+	Permissions  map[string]string       `json:"permissions"`
 }
 
 func trustPoliciesPath(owner, policyID string) string {
@@ -768,8 +744,7 @@ func (c *Client) GetTrustPolicy(ctx context.Context, owner, policyID string) (*T
 	return &resp, nil
 }
 
-// UpdateTrustPolicy sets every field of the policy to policy's, but its
-// permissions when policy has none, which the policy then keeps.
+// UpdateTrustPolicy sets every field of the policy to policy's.
 func (c *Client) UpdateTrustPolicy(ctx context.Context, owner, policyID string, policy TrustPolicy) (*TrustPolicy, error) {
 	var resp TrustPolicy
 	if err := c.do(ctx, http.MethodPatch, trustPoliciesPath(owner, policyID), policy, &resp); err != nil {
@@ -778,6 +753,71 @@ func (c *Client) UpdateTrustPolicy(ctx context.Context, owner, policyID string, 
 	return &resp, nil
 }
 
-func (c *Client) DeleteTrustPolicy(ctx context.Context, owner, policyID string) error {
-	return c.do(ctx, http.MethodDelete, trustPoliciesPath(owner, policyID), nil, nil)
+// OIDCPolicyRepositories is what an OIDC trust policy's target selects of
+// the organization's repositories: Visibilities, nil for any, narrows it.
+type OIDCPolicyRepositories struct {
+	PolicySelection
+	Visibilities []string `json:"visibilities"`
+}
+
+// OIDCPolicyTarget is the repositories, and the base branches, whose jobs an
+// OIDC trust policy matches.
+type OIDCPolicyTarget struct {
+	Repositories OIDCPolicyRepositories `json:"repositories"`
+	Branches     PolicySelection        `json:"branches"`
+}
+
+// OIDCPolicySettings is what an OIDC trust policy matches of a job besides
+// its target, for the CI of Provider, and what the job's token may do.
+type OIDCPolicySettings struct {
+	Provider    string                  `json:"provider"`
+	Conditions  GitHubActionsConditions `json:"conditions"`
+	Permissions map[string]string       `json:"permissions"`
+}
+
+// OIDCPolicy is an OIDC trust policy of an organization: which CI jobs get a
+// Mergify OIDC CI token from their ID token, and what that token may do.
+type OIDCPolicy struct {
+	ID          string             `json:"id,omitempty"`
+	Name        string             `json:"name"`
+	Enforcement string             `json:"enforcement"`
+	Target      OIDCPolicyTarget   `json:"target"`
+	Settings    OIDCPolicySettings `json:"settings"`
+}
+
+func oidcPoliciesPath(owner, policyID string) string {
+	path := "/orgs/" + url.PathEscape(owner) + "/oidc/policies"
+	if policyID != "" {
+		path += "/" + url.PathEscape(policyID)
+	}
+	return path
+}
+
+func (c *Client) CreateOIDCPolicy(ctx context.Context, owner string, policy OIDCPolicy) (*OIDCPolicy, error) {
+	var resp OIDCPolicy
+	if err := c.do(ctx, http.MethodPost, oidcPoliciesPath(owner, ""), policy, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) GetOIDCPolicy(ctx context.Context, owner, policyID string) (*OIDCPolicy, error) {
+	var resp OIDCPolicy
+	if err := c.do(ctx, http.MethodGet, oidcPoliciesPath(owner, policyID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// UpdateOIDCPolicy sets every field of the policy to policy's.
+func (c *Client) UpdateOIDCPolicy(ctx context.Context, owner, policyID string, policy OIDCPolicy) (*OIDCPolicy, error) {
+	var resp OIDCPolicy
+	if err := c.do(ctx, http.MethodPatch, oidcPoliciesPath(owner, policyID), policy, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) DeleteOIDCPolicy(ctx context.Context, owner, policyID string) error {
+	return c.do(ctx, http.MethodDelete, oidcPoliciesPath(owner, policyID), nil, nil)
 }

@@ -132,89 +132,6 @@
       }
     },
     "/ci/{owner}/oidc/trust-policies/{trust_policy_id}": {
-      "delete": {
-        "deprecated": true,
-        "security": [
-          {
-            "ApplicationKey": []
-          },
-          {
-            "AdminApplicationKey": []
-          },
-          {
-            "MergifyTokenBearerAuth": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "trust_policy_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 40,
-              "pattern": "^[a-zA-Z0-9\\-]+$"
-            }
-          },
-          {
-            "name": "Mergify-Version",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "204": {},
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CredentialRefusedBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/APIErrorBody"
-                }
-              }
-            }
-          },
-          "409": {},
-          "422": {},
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/APIVersionUnknownBody"
-                }
-              }
-            }
-          }
-        }
-      },
       "get": {
         "deprecated": true,
         "security": [
@@ -1342,6 +1259,405 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MergeQueuePolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialRefusedBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIVersionUnknownBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orgs/{owner}/oidc/policies": {
+      "post": {
+        "security": [
+          {
+            "ApplicationKey": []
+          },
+          {
+            "AdminApplicationKey": []
+          },
+          {
+            "MergifyTokenBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-zA-Z0-9\\-]+$"
+            }
+          },
+          {
+            "name": "Mergify-Version",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OIDCPolicyCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OIDCPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialRefusedBody"
+                }
+              }
+            }
+          },
+          "404": {},
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIVersionUnknownBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orgs/{owner}/oidc/policies/{policy_id}": {
+      "delete": {
+        "security": [
+          {
+            "ApplicationKey": []
+          },
+          {
+            "AdminApplicationKey": []
+          },
+          {
+            "MergifyTokenBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "policy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-zA-Z0-9\\-]+$"
+            }
+          },
+          {
+            "name": "Mergify-Version",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialRefusedBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "409": {},
+          "422": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIVersionUnknownBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "security": [
+          {
+            "ApplicationKey": []
+          },
+          {
+            "AdminApplicationKey": []
+          },
+          {
+            "MergifyTokenBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "policy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-zA-Z0-9\\-]+$"
+            }
+          },
+          {
+            "name": "Mergify-Version",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OIDCPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialRefusedBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
+          "422": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIVersionUnknownBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "security": [
+          {
+            "ApplicationKey": []
+          },
+          {
+            "AdminApplicationKey": []
+          },
+          {
+            "MergifyTokenBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "policy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[a-zA-Z0-9\\-]+$"
+            }
+          },
+          {
+            "name": "Mergify-Version",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OIDCPolicyPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OIDCPolicy"
                 }
               }
             }
@@ -2828,6 +3144,76 @@
         "additionalProperties": false,
         "type": "object"
       },
+      "GitHubActionsOIDCPolicySettings-Input": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "const": "github_actions"
+          },
+          "conditions": {
+            "$ref": "#/components/schemas/GitHubActionsConditions-Input"
+          },
+          "permissions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Access"
+            },
+            "propertyNames": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Resource"
+                },
+                {
+                  "type": "string",
+                  "const": "*"
+                }
+              ]
+            },
+            "type": "object",
+            "minProperties": 1
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "provider"
+        ]
+      },
+      "GitHubActionsOIDCPolicySettings-Output": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "const": "github_actions"
+          },
+          "conditions": {
+            "$ref": "#/components/schemas/GitHubActionsConditions-Output"
+          },
+          "permissions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Access"
+            },
+            "propertyNames": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Resource"
+                },
+                {
+                  "type": "string",
+                  "const": "*"
+                }
+              ]
+            },
+            "type": "object",
+            "minProperties": 1
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "provider",
+          "conditions",
+          "permissions"
+        ]
+      },
       "GitHubActionsTrustPolicy": {
         "properties": {
           "name": {
@@ -3364,6 +3750,417 @@
         "required": [
           "batch_pull_request"
         ]
+      },
+      "OIDCPolicy": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enforcement": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled"
+            ]
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "$ref": "#/components/schemas/OIDCPolicyListedTarget"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "$ref": "#/components/schemas/Actor"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Actor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitHubActionsOIDCPolicySettings-Output"
+              }
+            ],
+            "discriminator": {
+              "propertyName": "provider",
+              "mapping": {
+                "github_actions": "#/components/schemas/GitHubActionsOIDCPolicySettings-Output"
+              }
+            }
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "enforcement",
+          "repository",
+          "target",
+          "created_at",
+          "created_by",
+          "updated_at",
+          "updated_by",
+          "settings",
+          "last_used_at"
+        ]
+      },
+      "OIDCPolicyConditionsPatch": {
+        "properties": {
+          "events": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "any"
+              },
+              {
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z_]{1,64}$"
+                },
+                "type": "array",
+                "maxItems": 64,
+                "minItems": 1
+              }
+            ]
+          },
+          "workflows": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "any"
+              },
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnRepositoryWorkflow"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ReusableWorkflow-Input"
+                    }
+                  ]
+                },
+                "type": "array",
+                "maxItems": 100,
+                "minItems": 1
+              }
+            ]
+          },
+          "environments": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "any"
+              },
+              {
+                "items": {
+                  "type": "string",
+                  "maxLength": 255,
+                  "minLength": 1
+                },
+                "type": "array",
+                "maxItems": 100,
+                "minItems": 1
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "OIDCPolicyCreate": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 10000,
+            "minLength": 1
+          },
+          "enforcement": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled"
+            ],
+            "default": "active"
+          },
+          "target": {
+            "$ref": "#/components/schemas/OIDCPolicyTarget"
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitHubActionsOIDCPolicySettings-Input"
+              }
+            ],
+            "discriminator": {
+              "propertyName": "provider",
+              "mapping": {
+                "github_actions": "#/components/schemas/GitHubActionsOIDCPolicySettings-Input"
+              }
+            }
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "target",
+          "settings"
+        ]
+      },
+      "OIDCPolicyListedRepositories": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 1000
+          },
+          "exclude": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 1000
+          },
+          "visibilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "public",
+                    "internal",
+                    "private"
+                  ]
+                },
+                "type": "array",
+                "maxItems": 3,
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode",
+          "include",
+          "exclude",
+          "visibilities"
+        ]
+      },
+      "OIDCPolicyListedTarget": {
+        "properties": {
+          "repositories": {
+            "$ref": "#/components/schemas/OIDCPolicyListedRepositories"
+          },
+          "branches": {
+            "$ref": "#/components/schemas/TargetSelection-Output"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "repositories",
+          "branches"
+        ]
+      },
+      "OIDCPolicyPatch": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 10000,
+            "minLength": 1
+          },
+          "enforcement": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled"
+            ]
+          },
+          "target": {
+            "$ref": "#/components/schemas/OIDCPolicyTargetPatch"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/OIDCPolicySettingsPatch"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "OIDCPolicyRepositories": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "visibilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "public",
+                    "internal",
+                    "private"
+                  ]
+                },
+                "type": "array",
+                "maxItems": 3,
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode"
+        ]
+      },
+      "OIDCPolicySettingsPatch": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "github_actions"
+            ]
+          },
+          "conditions": {
+            "$ref": "#/components/schemas/OIDCPolicyConditionsPatch"
+          },
+          "permissions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Access"
+            },
+            "propertyNames": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Resource"
+                },
+                {
+                  "type": "string",
+                  "const": "*"
+                }
+              ]
+            },
+            "type": "object",
+            "minProperties": 1
+          }
+        },
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "OIDCPolicyTarget": {
+        "properties": {
+          "repositories": {
+            "$ref": "#/components/schemas/OIDCPolicyRepositories"
+          },
+          "branches": {
+            "$ref": "#/components/schemas/TargetSelection-Input"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "repositories",
+          "branches"
+        ]
+      },
+      "OIDCPolicyTargetPatch": {
+        "properties": {
+          "repositories": {
+            "$ref": "#/components/schemas/OIDCPolicyRepositories"
+          },
+          "branches": {
+            "$ref": "#/components/schemas/TargetSelection-Input"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object"
       },
       "OrganizationPolicyCreate": {
         "properties": {
@@ -4049,6 +4846,76 @@
           "owner",
           "name",
           "full_name"
+        ]
+      },
+      "TargetSelection-Input": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode"
+        ]
+      },
+      "TargetSelection-Output": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode",
+          "include",
+          "exclude"
         ]
       },
       "TestQuarantineNotificationConfiguration": {

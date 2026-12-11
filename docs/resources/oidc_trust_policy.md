@@ -12,11 +12,12 @@ jobs get a Mergify OIDC CI token from their ID token, and what that
 token may do on the job's repository. [OIDC Authentication for GitHub
 Actions][oidc] says how a job exchanges its ID token.
 
-A job gets a token when one policy of its organization matches it, and
-a policy matches when each of its lines does: `repositories`, and the
-`events`, `workflows` and `environments` of `github_actions`. Policies
-only allow: there is no order and no deny, so a strict policy cannot
-hold back what a broad one allows.
+A job gets a token when one active policy of its organization matches
+it, and a policy matches when each of its lines does: the repositories
+and the base branches of `target`, and the `events`, `workflows` and
+`environments` of `github_actions`. Policies only allow: there is no
+order and no deny, so a strict policy cannot hold back what a broad one
+allows.
 
 A change applies to the next exchange: the tokens already issued keep
 what the policy granted until they expire, within the hour. Destroying
@@ -47,25 +48,27 @@ resource "mergify_oidc_trust_policy" "ci" {
   github_actions = {}
 }
 
-data "github_repository" "app" {
-  full_name = "Mergifyio/app"
-}
-
 data "github_repository" "workflows" {
   full_name = "Mergifyio/workflows"
 }
 
-# Or trust fewer jobs: those of app that run the release workflow of
-# Mergifyio/workflows, at its protected main branch, in app's production
-# environment. Policies only allow, so this one narrows nothing while the one
-# above exists.
+# Or trust fewer jobs: those of app, on its main and release branches, that
+# run the release workflow of Mergifyio/workflows, at its protected main
+# branch, in app's production environment. Policies only allow, so this one
+# narrows nothing while the one above exists.
 resource "mergify_oidc_trust_policy" "app_releases" {
   owner = "Mergifyio"
   name  = "app releases"
 
-  repositories = {
-    mode = "only"
-    ids  = [data.github_repository.app.repo_id]
+  target = {
+    repositories = {
+      mode    = "only"
+      include = ["app"]
+    }
+    branches = {
+      mode    = "only"
+      include = ["main", "release/*"]
+    }
   }
 
   github_actions = {
@@ -89,15 +92,22 @@ resource "mergify_oidc_trust_policy" "app_releases" {
 - `name` (String) The policy's name, unique among the organization's
   trust policies.
 - `github_actions` (Attributes) What the policy matches of a GitHub
-  Actions job, besides its repository: its events, workflows and
-  environments. `{}` matches the jobs started by the CI events, running
+  Actions job, besides its repository and base branch: its events,
+  workflows and environments. `{}` matches the jobs started by the CI events, running
   any workflow, in any environment. See the nested schema below.
 
 ### Optional
 
-- `repositories` (Attributes) The repositories whose jobs the policy
-  matches. Defaults to every repository Mergify's GitHub App can access,
-  new ones included. See the nested schema below.
+- `enforcement` (String) `active` applies the policy; `disabled` keeps
+  it listed without allowing any job. Defaults to `active`.
+- `target` (Attributes) The repositories and the base branches whose
+  jobs the policy matches. Defaults to every repository Mergify's GitHub
+  App can access and every branch, new ones included. See the nested
+  schema below.
+- `repositories` (Attributes, Deprecated) The repositories whose jobs
+  the policy matches, by id: use `target` instead (see [Moving off
+  `repositories`](#moving-off-repositories)). See the nested schema
+  below.
 - `permissions` (Map of String) What the token of a job the policy
   matches may do on the job's own repository, resource by resource, as
   an application key's permissions: `read`, or `write`, which includes
@@ -111,7 +121,70 @@ resource "mergify_oidc_trust_policy" "app_releases" {
 
 - `id` (String) The id of the policy.
 
+### Nested Schema for `target`
+
+Optional:
+
+- `repositories` (Attributes) The repositories whose jobs the policy
+  matches. Defaults to every repository Mergify's GitHub App can access,
+  new ones included. See the nested schema below.
+- `branches` (Attributes) The base branches whose jobs the policy
+  matches: the branch a push updates or a run is started on, the base
+  branch of a pull request, the branch a GitHub merge queue group merges
+  into. A job of a tag, on no branch, is matched by `all` alone. A job of
+  a `pull_request` event runs the code of the pull request's head: anyone
+  who can push a branch to the repository gets the token of a policy
+  allowing that event, whatever its base branches. Defaults to every
+  branch. See the nested schema below.
+
+### Nested Schema for `target.repositories`
+
+Required:
+
+- `mode` (String) `all`: every repository Mergify's GitHub App can
+  access, new ones included; `only`: those `include` matches.
+
+Optional:
+
+- `include` (Set of String) With `only`, the repositories selected, at
+  least one: repository names, or glob patterns matching them as the
+  `*=` condition operator reads them (`app-*`). None with `all`.
+- `exclude` (Set of String) Repositories never selected, even when
+  included: names or glob patterns. Defaults to none.
+- `visibilities` (Set of String) On top of the rest, only the
+  repositories of these visibilities, `public`, `internal` or `private`:
+  matched against the visibility the job's ID token gives its repository
+  when the job runs, so a job whose ID token gives none is not matched.
+  Defaults to any.
+
+A name is a repository Mergify's GitHub App is installed on, which the
+policy keeps through a rename. Once the repository is deleted,
+transferred, or the app is no longer installed on it, Mergify shows it
+as `#` followed by its id, which only that policy accepts back. A name
+spelled with another case than GitHub's is kept as spelled.
+
+### Nested Schema for `target.branches`
+
+Required:
+
+- `mode` (String) `all`: every branch, new ones included; `only`: those
+  `include` matches.
+
+Optional:
+
+- `include` (Set of String) With `only`, the branches selected, at least
+  one: branch names or glob patterns as the `*=` condition operator
+  reads them (`release/*`, `stable/**`), a literal `{`, `}` or `,`
+  escaped with `\`. None with `all`.
+- `exclude` (Set of String) Branches never selected, even when included:
+  names or glob patterns. Defaults to none.
+
 ### Nested Schema for `repositories`
+
+Deprecated: use `target`. `repositories` writes only an active policy,
+on every base branch, through API routes Mergify serves until
+2028-06-30, and cannot be set beside `target` or with a disabled
+`enforcement`.
 
 Required:
 
@@ -165,18 +238,37 @@ Optional:
   pushing a branch cannot edit the workflow that holds the token.
 
 A name another policy of the organization holds fails the apply with
-`Trust policy name already taken`, a repository id Mergify's GitHub App
-cannot access in the organization with `Unknown repository in trust
-policy`. An organization holds at most 100 policies: past that, the
-apply fails with `Too many trust policies`. On a Mergify that predates
-trust policy permissions, whose policies grant CI Reporting alone,
-`permissions` other than the default fails with `Permissions unknown to
-this Mergify`.
+`Trust policy name already taken`, a repository name or id Mergify's
+GitHub App cannot access in the organization with `Unknown repository
+in trust policy`. An organization holds at most 100 policies: past
+that, the apply fails with `Too many trust policies`.
+
+## Moving off `repositories`
+
+`repositories` keeps working as it did, marked deprecated, until
+Mergify stops serving its API routes on 2028-06-30. `target` replaces
+it, naming the repositories rather than their ids:
+
+| `repositories`                                 | `target.repositories`                             |
+|------------------------------------------------|---------------------------------------------------|
+| left out, or `{ mode = "all" }`                | left out                                          |
+| `{ mode = "only", ids = [...] }`               | `{ mode = "only", include = [<names>] }`          |
+| `{ mode = "all_except", ids = [...] }`         | `{ mode = "all", exclude = [<names>] }`           |
+| `{ mode = "visibility", visibilities = [...] }`| `{ mode = "all", visibilities = [...] }`          |
+
+`terraform state show` lists the names of the repositories under
+`target.repositories` once the provider has read the policy: copy them,
+or take `name` from the GitHub provider's `github_repository`. Once the
+configuration says what the policy already holds, the plan shows no
+change. A configuration that left `repositories` out plans no change
+either.
 
 ## Import
 
 A trust policy can be imported using `<owner>:<trust_policy_id>`, the
-id `mergify oidc trust-policies list` shows:
+id `mergify oidc trust-policies list` shows. An imported policy is read
+into `target`: a configuration setting the deprecated `repositories`
+plans to write it once.
 
 ```shell
 terraform import mergify_oidc_trust_policy.ci Mergifyio:0b7e4c1a-1f0e-4a8e-9c52-5d1c1d0a2b3c
