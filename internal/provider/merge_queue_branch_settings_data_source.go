@@ -44,8 +44,8 @@ var mergeQueueAppliedPolicyType = types.ObjectType{AttrTypes: map[string]attr.Ty
 	"name":       types.StringType,
 	"repository": types.StringType,
 	"target": types.ObjectType{AttrTypes: map[string]attr.Type{
-		"repositories": mergeQueuePolicyPatternsType,
-		"branches":     mergeQueuePolicyPatternsType,
+		"repositories": mergeQueuePolicySelectionType,
+		"branches":     mergeQueuePolicySelectionType,
 	}},
 	"settings": mergeQueuePolicySettingsType,
 }}
@@ -58,20 +58,36 @@ func (d *MergeQueueBranchSettingsDataSource) Metadata(_ context.Context, req dat
 	resp.TypeName = req.ProviderTypeName + "_merge_queue_branch_settings"
 }
 
-func computedPatternsAttribute(description string) schema.SingleNestedAttribute {
+func computedSelectionAttribute(description string) schema.SingleNestedAttribute {
 	return schema.SingleNestedAttribute{
 		Computed:    true,
 		Description: description,
 		Attributes: map[string]schema.Attribute{
-			"include_patterns": schema.SetAttribute{
+			"mode": schema.StringAttribute{
+				Computed:    true,
+				Description: selectionModeDescription,
+			},
+			"include": schema.SetAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
-				Description: "The ones targeted.",
+				Description: "With `only`, those selected: names or glob patterns. None with `all`, and none when the target selects nothing.",
+			},
+			"exclude": schema.SetAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
+				Description: "Never selected, even when included: names or glob patterns.",
+			},
+			"include_patterns": schema.SetAttribute{
+				Computed:           true,
+				ElementType:        types.StringType,
+				DeprecationMessage: patternsDeprecation,
+				Description:        "Deprecated: " + patternsDeprecation + " The patterns `mode` and `include` make: `~ALL` for `all`.",
 			},
 			"exclude_patterns": schema.SetAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				Description: "The ones never targeted, even when included.",
+				Computed:           true,
+				ElementType:        types.StringType,
+				DeprecationMessage: patternsDeprecation,
+				Description:        "Deprecated: " + patternsDeprecation + " The patterns `exclude` makes; `~ALL` when the target selects nothing.",
 			},
 		},
 	}
@@ -149,8 +165,8 @@ func (d *MergeQueueBranchSettingsDataSource) Schema(_ context.Context, _ datasou
 							Computed:    true,
 							Description: "What the policy applies to.",
 							Attributes: map[string]schema.Attribute{
-								"repositories": computedPatternsAttribute("The repositories the policy applies to; null for a repository's policy."),
-								"branches":     computedPatternsAttribute("The base branches the policy applies to."),
+								"repositories": computedSelectionAttribute("The repositories the policy applies to; null for a repository's policy."),
+								"branches":     computedSelectionAttribute("The base branches the policy applies to."),
 							},
 						},
 						"settings": schema.SingleNestedAttribute{
@@ -187,13 +203,13 @@ func (d *MergeQueueBranchSettingsDataSource) Configure(_ context.Context, req da
 
 func appliedPolicyValue(ctx context.Context, policy MergeQueuePolicy, diags *diag.Diagnostics) attr.Value {
 	targetType := mergeQueueAppliedPolicyType.AttrTypes["target"].(types.ObjectType)
-	repositories := types.ObjectNull(mergeQueuePolicyPatternsType.AttrTypes)
+	repositories := types.ObjectNull(mergeQueuePolicySelectionType.AttrTypes)
 	if policy.Target.Repositories != nil {
-		repositories = patternsValue(ctx, *policy.Target.Repositories, diags).(types.Object)
+		repositories = mergeQueueSelectionValue(ctx, *policy.Target.Repositories, nil, diags)
 	}
 	target, dd := types.ObjectValue(targetType.AttrTypes, map[string]attr.Value{
 		"repositories": repositories,
-		"branches":     patternsValue(ctx, policy.Target.Branches, diags),
+		"branches":     mergeQueueSelectionValue(ctx, policy.Target.Branches, nil, diags),
 	})
 	diags.Append(dd...)
 	value, dd := types.ObjectValue(mergeQueueAppliedPolicyType.AttrTypes, map[string]attr.Value{

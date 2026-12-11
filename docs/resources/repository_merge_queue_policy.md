@@ -34,7 +34,8 @@ resource "mergify_repository_merge_queue_policy" "main" {
 
   target = {
     branches = {
-      include_patterns = ["main"]
+      mode    = "only"
+      include = ["main"]
     }
   }
 
@@ -77,21 +78,24 @@ Required:
 
 ### Nested Schema for `target.branches`
 
-Required:
-
-- `include_patterns` (Set of String) The base branches targeted, at
-  least one. A name, or a glob pattern matching names as the `*=`
-  condition operator does: `*` matches within one path segment, `**`
-  across `/`. `~ALL` matches every one. `~DEFAULT_BRANCH` matches the
-  repository's default branch.
-
 Optional:
 
-- `exclude_patterns` (Set of String) The base branches never targeted,
-  even when included. A name, or a glob pattern matching names as the
-  `*=` condition operator does: `*` matches within one path segment,
-  `**` across `/`. `~ALL` matches every one. `~DEFAULT_BRANCH` matches
-  the repository's default branch. Defaults to none.
+- `mode` (String) `all`: every branch, those to come included; `only`:
+  those `include` matches. Required unless the deprecated
+  `include_patterns` is set.
+- `include` (Set of String) With `only`, the branches selected, at least
+  one: branch names or glob patterns as the `*=` condition operator
+  reads them (`release/*`, `stable/**`), a literal `{`, `}` or `,`
+  escaped with `\`. None with `all`.
+- `exclude` (Set of String) The branches never selected, even when
+  included: names or glob patterns. Defaults to none.
+- `include_patterns` (Set of String, Deprecated) The base branches
+  targeted, at least one: a name, or a glob pattern matching names as
+  the `*=` condition operator does, `~ALL`, alone, for every one. Use
+  `mode` and `include` instead (see [Moving off the
+  patterns](#moving-off-the-patterns)).
+- `exclude_patterns` (Set of String, Deprecated) The base branches never
+  targeted, even when included. Use `exclude` instead.
 
 ### Nested Schema for `settings`
 
@@ -115,6 +119,29 @@ policy target pattern`, a name another policy of the same organization
 or repository holds with `Merge queue policy name already taken`. An
 organization, and a repository, hold at most 100 policies: past that,
 the apply fails with `Too many merge queue policies`.
+
+## Moving off the patterns
+
+`include_patterns` and `exclude_patterns` keep working, marked
+deprecated, until Mergify stops serving them on 2028-06-30. Mergify now
+saves what they select as a `mode`, an `include` and an `exclude`, which
+the provider reads back beside them:
+
+| Deprecated patterns                                | Selection                                    |
+|----------------------------------------------------|----------------------------------------------|
+| `include_patterns = ["~ALL"]`                      | `mode = "all"`                               |
+| `include_patterns = ["~ALL"]`, `exclude_patterns = [<x>]` | `mode = "all"`, `exclude = [<x>]`     |
+| `include_patterns = [<y>]`, `exclude_patterns = [<x>]`    | `mode = "only"`, `include = [<y>]`, `exclude = [<x>]` |
+
+Once the configuration of each selection says what the policy already
+holds, the plan shows no change, and a configuration still on the
+patterns plans none either. The patterns no Mergify saves as written
+fail the plan: `~DEFAULT_BRANCH`, which Mergify saves as the name of the
+default branch of the repositories the policy targets, `main` when they
+do not share one, so name the branch instead; `~ALL` beside other
+patterns, which it saves alone; and `~ALL` among those excluded, which
+selects nothing, so set `enforcement = "disabled"` to keep the policy
+without applying it.
 
 ## Import
 

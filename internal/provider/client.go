@@ -22,7 +22,7 @@ import (
 // The full Mergify API version this provider release is built against,
 // `YYYY-MM-DD.N`: a server serving only an older point of that date refuses
 // it, rather than answering 404 on the additions it calls.
-const apiVersion = "2026-11-20.13"
+const apiVersion = "2026-11-20.22"
 
 // pinnedVersion is apiVersion, read.
 var pinnedVersion = func() fullVersion {
@@ -537,18 +537,31 @@ type MergeQueuePolicySettings struct {
 	BatchPullRequest *bool `json:"batch_pull_request,omitempty"`
 }
 
-// MergeQueuePolicyPatterns is the names or glob patterns a policy's target
-// includes, and those it excludes.
-type MergeQueuePolicyPatterns struct {
+// MergeQueuePolicySelection is what a merge queue policy's target selects,
+// as Mergify answers it: the selection, and the deprecated patterns it
+// makes. A request sends the selection, or the patterns when AsPatterns.
+type MergeQueuePolicySelection struct {
+	PolicySelection
 	IncludePatterns []string `json:"include_patterns"`
 	ExcludePatterns []string `json:"exclude_patterns"`
+	AsPatterns      bool     `json:"-"`
+}
+
+func (s MergeQueuePolicySelection) MarshalJSON() ([]byte, error) {
+	if s.AsPatterns {
+		return json.Marshal(struct {
+			IncludePatterns []string `json:"include_patterns"`
+			ExcludePatterns []string `json:"exclude_patterns"`
+		}{s.IncludePatterns, s.ExcludePatterns})
+	}
+	return json.Marshal(s.PolicySelection)
 }
 
 // MergeQueuePolicyTarget is what a policy applies to. Repositories is nil
 // for a repository's policy, which applies to its own repository.
 type MergeQueuePolicyTarget struct {
-	Repositories *MergeQueuePolicyPatterns `json:"repositories,omitempty"`
-	Branches     MergeQueuePolicyPatterns  `json:"branches"`
+	Repositories *MergeQueuePolicySelection `json:"repositories,omitempty"`
+	Branches     MergeQueuePolicySelection  `json:"branches"`
 }
 
 type MergeQueuePolicy struct {

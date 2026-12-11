@@ -12,11 +12,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
 
 var (
@@ -40,16 +40,34 @@ const mergeQueuePolicyRule = "Every active merge queue policy whose target holds
 	"a draft pull request, which works with any CI."
 
 const patternDescription = "A name, or a glob pattern matching names as the `*=` condition operator does: " +
-	"`*` matches within one path segment, `**` across `/`. `~ALL` matches every one."
+	"`*` matches within one path segment, `**` across `/`. `~ALL`, alone in `include_patterns`, matches every one."
 
-const branchPatternDescription = patternDescription + " `~DEFAULT_BRANCH` matches the repository's default branch."
+const patternsDeprecation = "Use `mode`, `include` and `exclude`, which take no `~` pattern. " +
+	"Mergify serves the patterns until 2028-06-30."
 
 var enforcements = []string{"active", "disabled"}
 
-var mergeQueuePolicyPatternsType = types.ObjectType{AttrTypes: map[string]attr.Type{
+// The patterns that read back as written: `~ALL` alone among those
+// included, and not among those excluded, which Mergify saves as a target
+// selecting nothing. Mergify saves `~DEFAULT_BRANCH` as a branch name.
+const (
+	allPattern           = "~ALL"
+	defaultBranchPattern = "~DEFAULT_BRANCH"
+)
+
+var mergeQueuePolicySelectionType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"mode":             types.StringType,
+	"include":          types.SetType{ElemType: types.StringType},
+	"exclude":          types.SetType{ElemType: types.StringType},
 	"include_patterns": types.SetType{ElemType: types.StringType},
 	"exclude_patterns": types.SetType{ElemType: types.StringType},
 }}
+
+type mergeQueuePolicySelectionModel struct {
+	policySelectionModel
+	IncludePatterns types.Set `tfsdk:"include_patterns"`
+	ExcludePatterns types.Set `tfsdk:"exclude_patterns"`
+}
 
 var mergeQueuePolicySettingsType = types.ObjectType{AttrTypes: map[string]attr.Type{
 	"batch_pull_request": types.BoolType,
@@ -92,9 +110,9 @@ func (h mergeQueuePolicyHolder) parseImportID(id string) (MergeQueuePolicyScope,
 }
 
 func (h mergeQueuePolicyHolder) targetType() types.ObjectType {
-	attrTypes := map[string]attr.Type{"branches": mergeQueuePolicyPatternsType}
+	attrTypes := map[string]attr.Type{"branches": mergeQueuePolicySelectionType}
 	if h == organizationHolder {
-		attrTypes["repositories"] = mergeQueuePolicyPatternsType
+		attrTypes["repositories"] = mergeQueuePolicySelectionType
 	}
 	return types.ObjectType{AttrTypes: attrTypes}
 }
@@ -126,23 +144,57 @@ func requiredReplacingString(description string) schema.StringAttribute {
 	}
 }
 
-func patternsAttribute(description, patterns string) schema.SingleNestedAttribute {
+// selectionAttribute is what the target selects of the repositories or of
+// the base branches, its entries described by entries, which a
+// configuration sets either with `mode`, `include` and `exclude`, or with
+// the deprecated patterns.
+func selectionAttribute(description, entries string, branches bool) schema.SingleNestedAttribute {
+	deprecated := "Deprecated: " + patternsDeprecation + " "
+	var once []validator.Set
+	if !branches {
+		once = []validator.Set{repositoriesOnce{}}
+	}
 	return schema.SingleNestedAttribute{
-		Required:    true,
-		Description: description,
+		Required:      true,
+		Description:   description,
+		Validators:    []validator.Object{selectionForMode{}, patternsOrMode{branches}},
+		PlanModifiers: []planmodifier.Object{selectionPlan{}},
 		Attributes: map[string]schema.Attribute{
-			"include_patterns": schema.SetAttribute{
-				Required:    true,
-				ElementType: types.StringType,
-				Description: "The ones targeted, at least one. " + patterns,
-				Validators:  []validator.Set{setNotEmpty{"Must hold at least one pattern."}},
+			"mode": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: selectionModeDescription + " Required unless the deprecated `include_patterns` is set.",
+				Validators:  []validator.String{stringOneOf(selectionModes)},
 			},
-			"exclude_patterns": schema.SetAttribute{
+			"include": schema.SetAttribute{
 				Optional:    true,
 				Computed:    true,
 				ElementType: types.StringType,
-				Default:     setdefault.StaticValue(types.SetValueMust(types.StringType, []attr.Value{})),
-				Description: "The ones never targeted, even when included. " + patterns,
+				Description: includeDescription(entries),
+				Validators:  once,
+			},
+			"exclude": schema.SetAttribute{
+				Optional:    true,
+				Computed:    true,
+				ElementType: types.StringType,
+				Description: excludeDescription(entries),
+				Validators:  once,
+			},
+			"include_patterns": schema.SetAttribute{
+				Optional:           true,
+				Computed:           true,
+				ElementType:        types.StringType,
+				DeprecationMessage: patternsDeprecation,
+				Description:        deprecated + "The ones targeted, at least one. " + patternDescription,
+				Validators:         append([]validator.Set{setNotEmpty{"Must hold at least one pattern."}}, once...),
+			},
+			"exclude_patterns": schema.SetAttribute{
+				Optional:           true,
+				Computed:           true,
+				ElementType:        types.StringType,
+				DeprecationMessage: patternsDeprecation,
+				Description:        deprecated + "The ones never targeted, even when included. " + patternDescription + " Defaults to none.",
+				Validators:         once,
 			},
 		},
 	}
@@ -150,7 +202,8 @@ func patternsAttribute(description, patterns string) schema.SingleNestedAttribut
 
 func (r *MergeQueuePolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	targetAttributes := map[string]schema.Attribute{
-		"branches": patternsAttribute("The base branches the policy applies to.", branchPatternDescription),
+		"branches": selectionAttribute("The base branches the policy applies to: the base branch of a pull request or of a merge queue batch.",
+			"branch "+globDescription, true),
 	}
 	attributes := map[string]schema.Attribute{
 		"id": schema.StringAttribute{
@@ -188,7 +241,8 @@ func (r *MergeQueuePolicyResource) Schema(_ context.Context, _ resource.SchemaRe
 	case organizationHolder:
 		description = "Manage a merge queue policy of an organization, which sets merge queue settings for the base branches of the repositories it targets. " + mergeQueuePolicyRule
 		attributes["owner"] = requiredReplacingString("GitHub organization holding the policy.")
-		targetAttributes["repositories"] = patternsAttribute("The repositories the policy applies to.", patternDescription)
+		targetAttributes["repositories"] = selectionAttribute("The repositories the policy applies to. "+repositoryNamesDescription,
+			"repository names or glob patterns matching them, as the `*=` condition operator reads them (`app-*`)", false)
 	case repositoryHolder:
 		description = "Manage a merge queue policy of a repository, which sets merge queue settings for the base branches of the repository it targets. " + mergeQueuePolicyRule
 		attributes["owner"] = requiredReplacingString("GitHub organization or user that owns the repository.")
@@ -225,28 +279,35 @@ func (r *MergeQueuePolicyResource) scope(ctx context.Context, from attributeGett
 	return scope
 }
 
-func getPatterns(ctx context.Context, from attributeGetter, at path.Path, diags *diag.Diagnostics) MergeQueuePolicyPatterns {
-	var include, exclude types.Set
-	diags.Append(from.GetAttribute(ctx, at.AtName("include_patterns"), &include)...)
-	diags.Append(from.GetAttribute(ctx, at.AtName("exclude_patterns"), &exclude)...)
-	return MergeQueuePolicyPatterns{
-		IncludePatterns: orEmpty(setToStrings(ctx, include, diags)),
-		ExcludePatterns: orEmpty(setToStrings(ctx, exclude, diags)),
+// getSelection reads the selection at at of the plan, in the shape config
+// sets it.
+func getSelection(ctx context.Context, plan, config attributeGetter, at path.Path, diags *diag.Diagnostics) MergeQueuePolicySelection {
+	var selection mergeQueuePolicySelectionModel
+	diags.Append(plan.GetAttribute(ctx, at, &selection)...)
+	var mode types.String
+	diags.Append(config.GetAttribute(ctx, at.AtName("mode"), &mode)...)
+	if mode.IsNull() {
+		return MergeQueuePolicySelection{
+			AsPatterns:      true,
+			IncludePatterns: orEmpty(setToStrings(ctx, selection.IncludePatterns, diags)),
+			ExcludePatterns: orEmpty(setToStrings(ctx, selection.ExcludePatterns, diags)),
+		}
 	}
+	return MergeQueuePolicySelection{PolicySelection: selection.selection(ctx, diags)}
 }
 
 // policy reads the policy the plan describes.
-func (r *MergeQueuePolicyResource) policy(ctx context.Context, plan attributeGetter, diags *diag.Diagnostics) MergeQueuePolicy {
+func (r *MergeQueuePolicyResource) policy(ctx context.Context, plan, config attributeGetter, diags *diag.Diagnostics) MergeQueuePolicy {
 	target := path.Root("target")
 	policy := MergeQueuePolicy{
 		Name:        getString(ctx, plan, "name", diags),
 		Enforcement: getString(ctx, plan, "enforcement", diags),
 		Target: MergeQueuePolicyTarget{
-			Branches: getPatterns(ctx, plan, target.AtName("branches"), diags),
+			Branches: getSelection(ctx, plan, config, target.AtName("branches"), diags),
 		},
 	}
 	if r.holder == organizationHolder {
-		repositories := getPatterns(ctx, plan, target.AtName("repositories"), diags)
+		repositories := getSelection(ctx, plan, config, target.AtName("repositories"), diags)
 		policy.Target.Repositories = &repositories
 	}
 	var batchPullRequest types.Bool
@@ -255,14 +316,13 @@ func (r *MergeQueuePolicyResource) policy(ctx context.Context, plan attributeGet
 	return policy
 }
 
-func patternsValue(ctx context.Context, patterns MergeQueuePolicyPatterns, diags *diag.Diagnostics) attr.Value {
-	include, d := types.SetValueFrom(ctx, types.StringType, unique(patterns.IncludePatterns))
-	diags.Append(d...)
-	exclude, d := types.SetValueFrom(ctx, types.StringType, unique(patterns.ExcludePatterns))
-	diags.Append(d...)
-	value, d := types.ObjectValue(mergeQueuePolicyPatternsType.AttrTypes, map[string]attr.Value{
-		"include_patterns": include,
-		"exclude_patterns": exclude,
+// mergeQueueSelectionValue is the selection Mergify answered, each name
+// spelled as one of known equal to it but for case.
+func mergeQueueSelectionValue(ctx context.Context, selection MergeQueuePolicySelection, known []string, diags *diag.Diagnostics) types.Object {
+	value, d := types.ObjectValueFrom(ctx, mergeQueuePolicySelectionType.AttrTypes, mergeQueuePolicySelectionModel{
+		policySelectionModel: selectionModel(ctx, selection.PolicySelection, known, diags),
+		IncludePatterns:      setFrom(ctx, types.StringType, keepCasing(known, selection.IncludePatterns), diags),
+		ExcludePatterns:      setFrom(ctx, types.StringType, keepCasing(known, selection.ExcludePatterns), diags),
 	})
 	diags.Append(d...)
 	return value
@@ -276,17 +336,21 @@ func settingsValue(settings MergeQueuePolicySettings, diags *diag.Diagnostics) a
 	return value
 }
 
-// setState stores the policy as the API answered it.
-func (r *MergeQueuePolicyResource) setState(ctx context.Context, policy *MergeQueuePolicy, state attributeSetter, diags *diag.Diagnostics) {
+// setState stores the policy as the API answered it, its repositories
+// spelled as known, the plan or the state, spells them.
+func (r *MergeQueuePolicyResource) setState(ctx context.Context, policy *MergeQueuePolicy, known attributeGetter, state attributeSetter, diags *diag.Diagnostics) {
 	targetValues := map[string]attr.Value{
-		"branches": patternsValue(ctx, policy.Target.Branches, diags),
+		"branches": mergeQueueSelectionValue(ctx, policy.Target.Branches, nil, diags),
 	}
 	if r.holder == organizationHolder {
-		var repositories MergeQueuePolicyPatterns
+		var repositories MergeQueuePolicySelection
 		if policy.Target.Repositories != nil {
 			repositories = *policy.Target.Repositories
 		}
-		targetValues["repositories"] = patternsValue(ctx, repositories, diags)
+		var selection types.Object
+		diags.Append(known.GetAttribute(ctx, path.Root("target").AtName("repositories"), &selection)...)
+		names := selectedNames(ctx, selection, diags, "include", "exclude", "include_patterns", "exclude_patterns")
+		targetValues["repositories"] = mergeQueueSelectionValue(ctx, repositories, names, diags)
 	}
 	target, d := types.ObjectValue(r.holder.targetType().AttrTypes, targetValues)
 	diags.Append(d...)
@@ -311,6 +375,8 @@ func addMergeQueuePolicyError(diags *diag.Diagnostics, action string, err error)
 		diags.AddAttributeError(path.Root("settings").AtName("batch_pull_request"), "batch_pull_request = false is not available to this organization", detail)
 	case "MERGE_QUEUE_POLICY_INVALID_PATTERN":
 		diags.AddAttributeError(path.Root("target"), "Invalid merge queue policy target pattern", detail)
+	case "MERGE_QUEUE_POLICY_REPOSITORY_UNKNOWN":
+		diags.AddAttributeError(path.Root("target").AtName("repositories"), "Unknown repository in merge queue policy", detail)
 	case "MERGE_QUEUE_POLICY_NAME_TAKEN":
 		diags.AddAttributeError(path.Root("name"), "Merge queue policy name already taken", detail)
 	case "MERGE_QUEUE_POLICY_LIMIT_REACHED":
@@ -323,7 +389,7 @@ func addMergeQueuePolicyError(diags *diag.Diagnostics, action string, err error)
 func (r *MergeQueuePolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer r.client.warnOfSunset(&resp.Diagnostics)
 	scope := r.scope(ctx, req.Plan, &resp.Diagnostics)
-	policy := r.policy(ctx, req.Plan, &resp.Diagnostics)
+	policy := r.policy(ctx, req.Plan, req.Config, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -339,7 +405,7 @@ func (r *MergeQueuePolicyResource) Create(ctx context.Context, req resource.Crea
 	}
 
 	resp.State.Raw = req.Plan.Raw
-	r.setState(ctx, created, &resp.State, &resp.Diagnostics)
+	r.setState(ctx, created, req.Plan, &resp.State, &resp.Diagnostics)
 }
 
 func (r *MergeQueuePolicyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -360,14 +426,14 @@ func (r *MergeQueuePolicyResource) Read(ctx context.Context, req resource.ReadRe
 		addMergeQueuePolicyError(&resp.Diagnostics, "reading", err)
 		return
 	}
-	r.setState(ctx, policy, &resp.State, &resp.Diagnostics)
+	r.setState(ctx, policy, req.State, &resp.State, &resp.Diagnostics)
 }
 
 func (r *MergeQueuePolicyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer r.client.warnOfSunset(&resp.Diagnostics)
 	scope := r.scope(ctx, req.Plan, &resp.Diagnostics)
 	id := getString(ctx, req.State, "id", &resp.Diagnostics)
-	policy := r.policy(ctx, req.Plan, &resp.Diagnostics)
+	policy := r.policy(ctx, req.Plan, req.Config, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -379,7 +445,7 @@ func (r *MergeQueuePolicyResource) Update(ctx context.Context, req resource.Upda
 	}
 
 	resp.State.Raw = req.Plan.Raw
-	r.setState(ctx, updated, &resp.State, &resp.Diagnostics)
+	r.setState(ctx, updated, req.Plan, &resp.State, &resp.Diagnostics)
 }
 
 func (r *MergeQueuePolicyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -463,4 +529,110 @@ func (setsSomething) ValidateObject(_ context.Context, req validator.ObjectReque
 		}
 	}
 	resp.Diagnostics.AddAttributeError(req.Path, "No setting set", "A merge queue policy sets at least one setting.")
+}
+
+// patternsOrMode refuses a selection set both ways, or neither, and the
+// deprecated patterns that Mergify would not read back as written.
+type patternsOrMode struct {
+	// Whether the selection is of base branches, rather than repositories.
+	branches bool
+}
+
+func (patternsOrMode) Description(context.Context) string {
+	return "either `mode`, `include` and `exclude`, or the deprecated `include_patterns` and `exclude_patterns`"
+}
+
+func (v patternsOrMode) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (v patternsOrMode) ValidateObject(ctx context.Context, req validator.ObjectRequest, resp *validator.ObjectResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	var selection mergeQueuePolicySelectionModel
+	resp.Diagnostics.Append(req.ConfigValue.As(ctx, &selection, basetypes.ObjectAsOptions{})...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	const both = "Set `mode`, `include` and `exclude` in place of the deprecated `include_patterns` and `exclude_patterns`."
+	switch {
+	case selection.Mode.IsNull() && selection.IncludePatterns.IsNull():
+		resp.Diagnostics.AddAttributeError(req.Path.AtName("mode"), "Missing mode", "Set `mode`, `all` or `only`.")
+	case !selection.IncludePatterns.IsNull() && !selection.Mode.IsNull():
+		resp.Diagnostics.AddAttributeError(req.Path.AtName("include_patterns"), "Both mode and patterns", both)
+	case !selection.ExcludePatterns.IsNull() && !selection.Mode.IsNull():
+		resp.Diagnostics.AddAttributeError(req.Path.AtName("exclude_patterns"), "Both mode and patterns", both)
+	case !selection.IncludePatterns.IsNull() && !(selection.Include.IsNull() && selection.Exclude.IsNull()):
+		resp.Diagnostics.AddAttributeError(req.Path.AtName("include_patterns"), "Both patterns and include or exclude", both)
+	}
+	for _, at := range []struct {
+		name     string
+		patterns types.Set
+	}{{"include_patterns", selection.IncludePatterns}, {"exclude_patterns", selection.ExcludePatterns}} {
+		holds := func(pattern string) bool {
+			return slices.ContainsFunc(at.patterns.Elements(), types.StringValue(pattern).Equal)
+		}
+		switch {
+		case v.branches && holds(defaultBranchPattern):
+			resp.Diagnostics.AddAttributeError(req.Path.AtName(at.name), "~DEFAULT_BRANCH in patterns",
+				"Mergify saves `~DEFAULT_BRANCH` as the name of the default branch of the repositories the policy "+
+					"targets, `main` when they do not share one, which the next plan would show as a change: name the "+
+					"branch instead, with `mode = \"only\"` and `include = [\"main\"]` for instance.")
+		case at.name == "exclude_patterns" && holds(allPattern):
+			resp.Diagnostics.AddAttributeError(req.Path.AtName(at.name), "~ALL excluded",
+				"Excluding every one selects nothing: set `enforcement = \"disabled\"` to keep the policy without applying it.")
+		case holds(allPattern) && len(at.patterns.Elements()) > 1:
+			resp.Diagnostics.AddAttributeError(req.Path.AtName(at.name), "~ALL with other patterns",
+				"`~ALL` includes every one, which Mergify saves alone: list it alone, or set `mode = \"all\"`.")
+		}
+	}
+}
+
+// selectionPlan plans the attributes of a selection its configuration
+// leaves out: those of the other way of setting it are the state's when the
+// configured ones are, and unknown otherwise, as Mergify derives them.
+type selectionPlan struct{}
+
+func (selectionPlan) Description(context.Context) string {
+	return "plans the selection the configuration does not set as the one the state holds"
+}
+
+func (v selectionPlan) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (selectionPlan) PlanModifyObject(ctx context.Context, req planmodifier.ObjectRequest, resp *planmodifier.ObjectResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	var plan, state mergeQueuePolicySelectionModel
+	resp.Diagnostics.Append(req.ConfigValue.As(ctx, &plan, basetypes.ObjectAsOptions{})...)
+	held := !req.StateValue.IsNull() && !req.StateValue.IsUnknown()
+	if held {
+		resp.Diagnostics.Append(req.StateValue.As(ctx, &state, basetypes.ObjectAsOptions{})...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	orNone := func(set types.Set) types.Set {
+		if set.IsNull() {
+			return emptyStringSet
+		}
+		return set
+	}
+	unknown := types.SetUnknown(types.StringType)
+	if !plan.Mode.IsNull() {
+		plan.Include, plan.Exclude = orNone(plan.Include), orNone(plan.Exclude)
+		plan.IncludePatterns, plan.ExcludePatterns = unknown, unknown
+		if held && !state.IncludePatterns.IsNull() && plan.Mode.Equal(state.Mode) && plan.Include.Equal(state.Include) && plan.Exclude.Equal(state.Exclude) {
+			plan.IncludePatterns, plan.ExcludePatterns = state.IncludePatterns, state.ExcludePatterns
+		}
+	} else {
+		plan.ExcludePatterns = orNone(plan.ExcludePatterns)
+		plan.Mode, plan.Include, plan.Exclude = types.StringUnknown(), unknown, unknown
+		// A state written by 0.6.0, not refreshed, holds no mode.
+		if held && !state.Mode.IsNull() && plan.IncludePatterns.Equal(state.IncludePatterns) && plan.ExcludePatterns.Equal(state.ExcludePatterns) {
+			plan.Mode, plan.Include, plan.Exclude = state.Mode, state.Include, state.Exclude
+		}
+	}
+	value, d := types.ObjectValueFrom(ctx, mergeQueuePolicySelectionType.AttrTypes, plan)
+	resp.Diagnostics.Append(d...)
+	resp.PlanValue = value
 }
