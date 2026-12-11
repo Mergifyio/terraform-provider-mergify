@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "version": "2026-11-20.13"
+    "version": "2026-11-20.22"
   },
   "servers": [
     {
@@ -1181,7 +1181,15 @@
               }
             }
           },
-          "409": {},
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
           "422": {},
           "400": {
             "content": {
@@ -1736,6 +1744,23 @@
             }
           },
           {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
             "name": "cursor",
             "in": "query",
             "required": false,
@@ -2221,7 +2246,15 @@
               }
             }
           },
-          "409": {},
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIErrorBody"
+                }
+              }
+            }
+          },
           "422": {},
           "400": {
             "content": {
@@ -2730,6 +2763,7 @@
           "APPLICATION_KEY_EXPIRED",
           "APPLICATION_KEY_REFUSED",
           "AUTO_QUARANTINE_CONFIG_NOT_FOUND",
+          "BILLING_ADMIN_ROLE_REQUIRED",
           "CI_ADMIN_ROLE_REQUIRED",
           "CI_ID_TOKEN_AUDIENCE_REFUSED",
           "CI_ID_TOKEN_EXCHANGE_NOT_FOUND",
@@ -2753,11 +2787,13 @@
           "CI_TRUST_POLICY_UNREADABLE",
           "COMMAND_RESTRICTED",
           "CONFIGURATION_BRANCH_REFUSED",
+          "CONFIGURATION_FILE_UNREADABLE",
           "CONFIGURATION_GITHUB_APP_ACCESS_REQUIRED",
           "CONFIGURATION_INVALID",
           "CONFIGURATION_REFUSED_BY_REPOSITORY_RULES",
           "CONFIGURATION_SIGNED_COMMITS_REQUIRED",
           "DEFAULT_BRANCH_NOT_FOUND",
+          "DELEGATION_ADMIN_ROLE_REQUIRED",
           "FLAKY_DETECTION_NOT_CONFIGURED",
           "GITHUB_ACCOUNT_SUSPENDED",
           "GITHUB_APP_ACCESS_LOST",
@@ -2767,6 +2803,7 @@
           "GITHUB_UPSTREAM_REQUEST_FORBIDDEN",
           "GITHUB_UPSTREAM_REQUEST_REJECTED",
           "GITHUB_UPSTREAM_UNAVAILABLE",
+          "INTEGRATIONS_ADMIN_ROLE_REQUIRED",
           "INTEGRATION_NOT_CONFIGURED",
           "INVALID_CURSOR",
           "IP_ALLOW_LIST_NOT_CONFIGURED",
@@ -2777,6 +2814,8 @@
           "MERGE_QUEUE_POLICY_LIMIT_REACHED",
           "MERGE_QUEUE_POLICY_NAME_TAKEN",
           "MERGE_QUEUE_POLICY_NOT_FOUND",
+          "MERGE_QUEUE_POLICY_REPOSITORY_UNKNOWN",
+          "MERGE_QUEUE_POLICY_UNREADABLE",
           "MERGE_QUEUE_SETTING_INVALID_BRANCH_PATTERN",
           "MERGE_QUEUE_SETTING_NOT_AVAILABLE",
           "MERGE_QUEUE_SETTING_TOO_MANY_BRANCH_PATTERNS",
@@ -2818,6 +2857,7 @@
           "TEST_ALREADY_QUARANTINED",
           "TEST_BRANCH_NOT_TRACKED",
           "TEST_FAILURE_NOT_FOUND",
+          "TEST_NAME_GOES_BY_TOO_MANY_TESTS",
           "TEST_NOT_FOUND",
           "TEST_RESULTS_INGESTION_NOT_ENABLED",
           "TEST_RETRY_NOT_CONFIGURED",
@@ -3597,9 +3637,6 @@
           "target": {
             "$ref": "#/components/schemas/PolicyTarget"
           },
-          "settings": {
-            "$ref": "#/components/schemas/PolicySettings"
-          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -3627,6 +3664,9 @@
                 "type": "null"
               }
             ]
+          },
+          "settings": {
+            "$ref": "#/components/schemas/PolicySettings"
           }
         },
         "type": "object",
@@ -3636,11 +3676,66 @@
           "enforcement",
           "repository",
           "target",
-          "settings",
           "created_at",
           "created_by",
           "updated_at",
-          "updated_by"
+          "updated_by",
+          "settings"
+        ]
+      },
+      "MergeQueuePolicySelection": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "include_patterns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "deprecated": true
+          },
+          "exclude_patterns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "deprecated": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode",
+          "include",
+          "exclude",
+          "include_patterns",
+          "exclude_patterns"
         ]
       },
       "MergeQueueResolvedBranchSettingSource": {
@@ -4288,6 +4383,31 @@
       },
       "PolicyBranches": {
         "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
           "include_patterns": {
             "items": {
               "type": "string",
@@ -4296,7 +4416,8 @@
             },
             "type": "array",
             "maxItems": 50,
-            "minItems": 1
+            "minItems": 1,
+            "deprecated": true
           },
           "exclude_patterns": {
             "items": {
@@ -4305,17 +4426,40 @@
               "minLength": 1
             },
             "type": "array",
-            "maxItems": 50
+            "maxItems": 50,
+            "deprecated": true
           }
         },
         "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "include_patterns"
-        ]
+        "type": "object"
       },
       "PolicyRepositories": {
         "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "only"
+            ]
+          },
+          "include": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
+          "exclude": {
+            "items": {
+              "type": "string",
+              "maxLength": 10000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 100
+          },
           "include_patterns": {
             "items": {
               "type": "string",
@@ -4324,7 +4468,8 @@
             },
             "type": "array",
             "maxItems": 50,
-            "minItems": 1
+            "minItems": 1,
+            "deprecated": true
           },
           "exclude_patterns": {
             "items": {
@@ -4333,14 +4478,12 @@
               "minLength": 1
             },
             "type": "array",
-            "maxItems": 50
+            "maxItems": 50,
+            "deprecated": true
           }
         },
         "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "include_patterns"
-        ]
+        "type": "object"
       },
       "PolicySettings": {
         "properties": {
@@ -4372,7 +4515,7 @@
           "repositories": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/PolicyRepositories"
+                "$ref": "#/components/schemas/MergeQueuePolicySelection"
               },
               {
                 "type": "null"
@@ -4380,7 +4523,7 @@
             ]
           },
           "branches": {
-            "$ref": "#/components/schemas/PolicyBranches"
+            "$ref": "#/components/schemas/MergeQueuePolicySelection"
           }
         },
         "type": "object",
