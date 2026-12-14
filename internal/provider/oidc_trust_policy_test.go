@@ -6,6 +6,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1343,6 +1345,82 @@ func TestTrustPolicyValidatorsSkipUnknown(t *testing.T) {
 	for name, diags := range map[string]diag.Diagnostics{"repositories": repositoriesResp.Diagnostics, "selection": selectionResp.Diagnostics, "workflow": workflowResp.Diagnostics} {
 		if diags.HasError() {
 			t.Errorf("%s: got %v, want no error on an unknown value", name, diags)
+		}
+	}
+}
+
+// `*` warns that it is deprecated, and grants nothing beyond the list Mergify
+// froze it to: a resource added since is granted beside it.
+func TestEveryResourceDeprecatedAndFrozen(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		permissions map[string]string
+		warns       bool
+		refused     string
+	}{
+		{name: "named", permissions: map[string]string{"ci_reporting": "write", "merge_queue_pause": "write"}},
+		{name: "every resource", permissions: map[string]string{"*": "write", "ci_reporting": "write"}, warns: true},
+		{name: "added later beside it", permissions: map[string]string{"*": "write", "added_later": "read"}, warns: true},
+		{name: "frozen beside it", permissions: map[string]string{"*": "write", "merge_queue": "read"}, warns: true, refused: "Permission granted twice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp validator.MapResponse
+			permissionsValidator{}.ValidateMap(t.Context(), validator.MapRequest{ConfigValue: stringMap(tc.permissions)}, &resp)
+			if warns := resp.Diagnostics.WarningsCount() == 1 && resp.Diagnostics.Warnings()[0].Summary() == "Every resource is deprecated"; warns != tc.warns {
+				t.Errorf("got warnings %v, want the deprecation: %v", resp.Diagnostics.Warnings(), tc.warns)
+			}
+			var refused []string
+			for _, d := range resp.Diagnostics.Errors() {
+				refused = append(refused, d.Summary())
+			}
+			var want []string
+			if tc.refused != "" {
+				want = []string{tc.refused}
+			}
+			if !slices.Equal(refused, want) {
+				t.Errorf("got errors %v, want %v", refused, want)
+			}
+		})
+	}
+}
+
+// The resource page lists what `*` reaches as the validator holds it.
+func TestReachedByEveryResourceDocumented(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "resources", "oidc_trust_policy.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(raw), "## Moving off Every resource\n\n")
+	if !ok {
+		t.Fatal("docs/resources/oidc_trust_policy.md has no Moving off Every resource section")
+	}
+	paragraph, _, _ := strings.Cut(section, "\n\n")
+	var documented []string
+	for _, match := range regexp.MustCompile("`([a-z_]+)`").FindAllStringSubmatch(paragraph, -1) {
+		documented = append(documented, match[1])
+	}
+	if !slices.Equal(documented, reachedByEveryResource) {
+		t.Errorf("the page lists %v, want %v", documented, reachedByEveryResource)
+	}
+}
+
+// The frozen list names resources of the contract.
+func TestReachedByEveryResourceIsInTheContract(t *testing.T) {
+	var contract struct {
+		Components struct {
+			Schemas struct {
+				Resource struct {
+					Enum []string `json:"enum"`
+				} `json:"Resource"`
+			} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(contractDocument, &contract); err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range reachedByEveryResource {
+		if !slices.Contains(contract.Components.Schemas.Resource.Enum, resource) {
+			t.Errorf("%q is no Resource of the contract", resource)
 		}
 	}
 }

@@ -53,8 +53,9 @@ Provide a Mergify application key (see [Mergify API auth][auth]) via, in priorit
 The `GITHUB_TOKEN` environment variable is not used.
 
 The key needs the permissions of the resources and data sources you use, listed in
-[docs/index.md](docs/index.md#application-key-permissions) and on each resource's page. A key
-granted **Every resource** at Read & write holds them all.
+[docs/index.md](docs/index.md#application-key-permissions) and on each resource's page: grant
+each by name. **Every resource** (`*`) reaches only a list of resources Mergify froze, none it
+adds later.
 
 [auth]: https://docs.mergify.com/api/usage
 
