@@ -54,6 +54,9 @@ what the resources and data sources you use need:
 | Resource or data source | Permissions |
 | --- | --- |
 | `mergify_oidc_trust_policy` | OIDC Trust Policies: Read & write |
+| `mergify_organization_merge_queue_policy` | Merge Queue Settings: Read & write |
+| `mergify_repository_merge_queue_policy` | Merge Queue Settings: Read & write |
+| `mergify_merge_queue_branch_settings` (data source) | Merge Queue Settings: Read |
 | `mergify_organization_default_products` | Products: Read & write |
 | `mergify_repository_products` | Products: Read & write, Repositories: Read |
 | `mergify_slack_ci_insights_notification` | Slack: Read & write |
@@ -61,9 +64,12 @@ what the resources and data sources you use need:
 | `mergify_slack_test_quarantine_notification` | Slack: Read & write |
 | `mergify_slack_channel` (data source) | Slack: Read |
 
-A key granted **Every resource** at Read & write holds all of these, and so
-does an `admin` key created before permissions existed. On a Mergify
-installation that still offers only admin and CI keys, use an admin key.
+Grant each of them by name. A key granted **Every resource** (`*`) at
+Read & write holds all of these, and so does an `admin` key created before
+permissions existed, but Every resource reaches only a list of resources
+Mergify froze, none it adds later: a later release of the provider may need
+one it lacks. On a Mergify installation that still offers only admin and CI
+keys, use an admin key.
 
 A CI key, granted only CI Reporting, is refused on every resource of this
 provider: when Terraform runs in a CI job, make sure `MERGIFY_TOKEN` is not

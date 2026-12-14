@@ -24,6 +24,11 @@ Writing a policy requires the organization admin role. The merge queues
 of its repositories apply a change on their next pass. Destroying the
 resource deletes the policy.
 
+## Application key permissions
+
+The application key needs Merge Queue Settings at Read & write
+(`merge_queue_settings: write` in the [API Reference][api-reference]).
+
 ## Example Usage
 
 ```terraform
@@ -183,3 +188,5 @@ A merge queue policy can be imported using `<owner>:<policy_id>`:
 ```shell
 terraform import mergify_organization_merge_queue_policy.no_drafts Mergifyio:0b7e4c1a-1f0e-4a8e-9c52-5d1c1d0a2b3c
 ```
+
+[api-reference]: https://docs.mergify.com/api

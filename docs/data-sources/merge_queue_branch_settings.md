@@ -19,6 +19,11 @@ agree, and the safest value when they disagree: for
 `batch_pull_request`, `true`, a draft pull request, which works with any
 CI.
 
+## Application key permissions
+
+The application key needs Merge Queue Settings at Read
+(`merge_queue_settings: read` in the [API Reference][api-reference]).
+
 ## Example Usage
 
 ```terraform
@@ -90,3 +95,5 @@ Read-Only:
   2028-06-30.
 - `settings` (Attributes) The merge queue settings the policy sets:
   `batch_pull_request` (Boolean), null when the policy leaves it alone.
+
+[api-reference]: https://docs.mergify.com/api
