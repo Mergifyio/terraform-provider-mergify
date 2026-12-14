@@ -53,8 +53,24 @@ const githubActionsProvider = "github_actions"
 // which no GitHub event is named.
 const anyEvent = "any"
 
-// everyResource grants its level on every resource but `ci_reporting`.
+// everyResource, Every resource, is deprecated: it grants its level on the
+// resources of reachedByEveryResource alone.
 const everyResource = "*"
+
+// reachedByEveryResource is the list Mergify froze `*` to, `ci_reporting`
+// excepted: a resource added since is granted only by naming it, even beside
+// `*`.
+var reachedByEveryResource = []string{
+	"merge_queue", "merge_queue_statistics", "merge_queue_pause", "scheduled_freezes", "merge_queue_settings",
+	"merge_protections", "ci_jobs", "job_retry_rules", "runners", "runner_fleet_settings", "tests", "quarantines",
+	"test_retry_settings", "flaky_detection_settings", "test_tracked_branches", "test_selection", "repositories",
+	"configuration", "pull_requests", "simulators", "activity_log", "slack", "datadog", "users", "products", "roles",
+	"api_version", "oidc_trust_policies",
+}
+
+const everyResourceDeprecation = "`*`, Every resource, is deprecated: it gives its level on a list of resources " +
+	"Mergify froze, `ci_reporting` excepted, and on none Mergify adds later. A release of this provider that moves " +
+	"to the next API version refuses it."
 
 var ciEvents = []string{"push", "pull_request", "merge_group", "schedule", "workflow_dispatch"}
 
@@ -321,12 +337,12 @@ func (r *OIDCTrustPolicyResource) Schema(_ context.Context, _ resource.SchemaReq
 				Computed:    true,
 				ElementType: types.StringType,
 				Default:     mapdefault.StaticValue(stringMap(ciOnlyPermissions)),
-				Description: "What the token of a job the policy matches may do on the job's own repository, resource by " +
-					"resource, as an application key's permissions: `read`, or `write`, which includes read. `*` gives its " +
-					"level on every resource but `ci_reporting`. A job several policies match gets what each of them grants. " +
-					"Defaults to `{ ci_reporting = \"write\" }`, CI Reporting alone. An application key writes only the " +
-					"policies granting CI Reporting alone: only an organization admin, signed in as themselves, writes, " +
-					"changes or deletes one granting more.",
+				Description: "What the token of a job the policy matches may do on the job's own repository, as an " +
+					"application key's permissions: each resource named with its level, `read`, or `write`, which " +
+					"includes read. A job several policies match gets what each of them grants. Defaults to " +
+					"`{ ci_reporting = \"write\" }`, CI Reporting alone. An application key writes only the policies " +
+					"granting CI Reporting alone: only an organization admin, signed in as themselves, writes, changes " +
+					"or deletes one granting more. " + everyResourceDeprecation,
 				Validators: []validator.Map{permissionsValidator{}},
 			},
 		},
@@ -879,7 +895,7 @@ func (refPinsReusableWorkflow) ValidateObject(_ context.Context, req validator.O
 
 // permissionsValidator refuses a level that is not one, no permission at
 // all, and a permission that `*` grants already, which the API would leave
-// out of the policy.
+// out of the policy. It warns that `*` is deprecated.
 type permissionsValidator struct{}
 
 func (permissionsValidator) Description(context.Context) string {
@@ -908,13 +924,18 @@ func (permissionsValidator) ValidateMap(ctx context.Context, req validator.MapRe
 		}
 		return value.ValueString(), true
 	}
+	if _, ok := elements[everyResource]; ok {
+		resp.Diagnostics.AddAttributeWarning(req.Path.AtMapKey(everyResource), "Every resource is deprecated",
+			everyResourceDeprecation+" Name each resource the jobs use instead: an organization admin replaces `*` "+
+				"in the Mergify dashboard or with the `mergify` CLI, then `permissions` names what the policy grants.")
+	}
 	every, everyKnown := level(everyResource)
 	for _, grantee := range slices.Sorted(maps.Keys(elements)) {
 		if value, ok := elements[grantee].(types.String); ok {
 			stringOneOf(permissionLevels).check(ctx, req.Path.AtMapKey(grantee), value, &resp.Diagnostics)
 		}
 		access, known := level(grantee)
-		if known && everyKnown && grantee != everyResource && grantee != "ci_reporting" && (every == "write" || access == "read") {
+		if known && everyKnown && slices.Contains(reachedByEveryResource, grantee) && (every == "write" || access == "read") {
 			resp.Diagnostics.AddAttributeError(req.Path.AtMapKey(grantee), "Permission granted twice",
 				fmt.Sprintf("`*` grants `%s` at `%s` already: leave it out.", grantee, access))
 		}

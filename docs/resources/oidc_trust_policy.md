@@ -109,13 +109,15 @@ resource "mergify_oidc_trust_policy" "app_releases" {
   `repositories`](#moving-off-repositories)). See the nested schema
   below.
 - `permissions` (Map of String) What the token of a job the policy
-  matches may do on the job's own repository, resource by resource, as
-  an application key's permissions: `read`, or `write`, which includes
-  read. `*` gives its level on every resource but `ci_reporting`. A job
-  several policies match gets what each of them grants. Defaults to
-  `{ ci_reporting = "write" }`, CI Reporting alone: an application key
-  writes no other (see [Application key
-  permissions](#application-key-permissions)).
+  matches may do on the job's own repository, as an application key's
+  permissions: each resource named with its level, `read`, or `write`,
+  which includes read. A job several policies match gets what each of
+  them grants. Defaults to `{ ci_reporting = "write" }`, CI Reporting
+  alone: an application key writes no other (see [Application key
+  permissions](#application-key-permissions)). `*`, Every resource, is
+  deprecated: it reaches a list of resources Mergify froze, and none
+  added later (see [Moving off Every
+  resource](#moving-off-every-resource)).
 
 ### Read-Only
 
@@ -262,6 +264,37 @@ or take `name` from the GitHub provider's `github_repository`. Once the
 configuration says what the policy already holds, the plan shows no
 change. A configuration that left `repositories` out plans no change
 either.
+
+## Moving off Every resource
+
+`*`, Every resource, is deprecated. It gives its level on the list of
+resources Mergify froze it to, and on no other: `merge_queue`,
+`merge_queue_statistics`, `merge_queue_pause`, `scheduled_freezes`,
+`merge_queue_settings`, `merge_protections`, `ci_jobs`,
+`job_retry_rules`, `runners`, `runner_fleet_settings`, `tests`,
+`quarantines`, `test_retry_settings`, `flaky_detection_settings`,
+`test_tracked_branches`, `test_selection`, `repositories`,
+`configuration`, `pull_requests`, `simulators`, `activity_log`, `slack`,
+`datadog`, `users`, `products`, `roles`, `api_version` and
+`oidc_trust_policies`. A resource Mergify adds later is granted only by
+naming it, even beside `*`.
+
+A configuration using `*` keeps working with this release, and each
+plan warns of it. A release of the provider that moves to the next API
+version refuses it.
+
+Name instead the resources the jobs use, each with the level they need.
+An application key writes no policy granting more than CI Reporting, so
+an organization admin replaces `*` in the Mergify dashboard or with the
+`mergify` CLI first. Once the configuration names what the policy then
+grants, the plan shows no change:
+
+```terraform
+permissions = {
+  ci_reporting      = "write"
+  merge_queue_pause = "write"
+}
+```
 
 ## Import
 
