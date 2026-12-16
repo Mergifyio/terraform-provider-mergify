@@ -9,11 +9,12 @@ shared:
     merge_method: squash
   CheckRuns: &CheckRuns
     - check-success = test
-  DefaultReviewCond: &DefaultReviewCond
-    - "#approved-reviews-by >= 1"
-    - author = dependabot[bot]
-    - author = renovate[bot]
-    - author = mergify-ci-bot
+  # The release workflow signs the provider.
+  NeedsReviewCond: &NeedsReviewCond
+    - and:
+        - -author = dependabot[bot]
+        - -author = renovate[bot]
+    - files = .github/workflows/release.yml
 
 queue_rules:
   - name: automated updates
@@ -40,16 +41,13 @@ queue_rules:
 pull_request_rules:
   - name: request review
     conditions:
-      - -author=dependabot[bot]
-      - -author=renovate[bot]
-      - -author=mergify-ci-bot
       - -merged
       - -closed
       - and: *CheckRuns
       - "#changes-requested-reviews-by=0"
       - review-requested!=@devs
-      - not:
-          or: *DefaultReviewCond
+      - or: *NeedsReviewCond
+      - -approved-reviews-by = @devs
     actions:
       request_reviews:
         teams:
@@ -62,9 +60,12 @@ merge_protections:
       - and: *CheckRuns
 
   - name: 👀 Review Requirements
-    if: []
+    # In `if`, read off each pull request: a success condition reads `files` across a whole batch.
+    if:
+      - or: *NeedsReviewCond
     success_conditions:
-      - or: *DefaultReviewCond
+      # `#approved-reviews-by` would count a bot's approval too.
+      - approved-reviews-by = @devs
 
 merge_queue:
   max_parallel_checks: 5
