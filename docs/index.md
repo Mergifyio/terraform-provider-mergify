@@ -53,7 +53,7 @@ what the resources and data sources you use need:
 
 | Resource or data source | Permissions |
 | --- | --- |
-| `mergify_oidc_trust_policy` | OIDC Trust Policies: Read & write |
+| `mergify_oidc_trust_policy` | OIDC Trust Policies: Read & write; Repositories: Read with the deprecated `repositories` naming ids |
 | `mergify_organization_merge_queue_policy` | Merge Queue Settings: Read & write |
 | `mergify_repository_merge_queue_policy` | Merge Queue Settings: Read & write |
 | `mergify_merge_queue_branch_settings` (data source) | Merge Queue Settings: Read |
