@@ -25,9 +25,8 @@ version ([API Versions](https://docs.mergify.com/api/versions)). So:
   says what it changes: adapt every call it changes in the same pull
   request.
 - Never pin `next`: it is not released, and changes until it is.
-- A moved pin reaches users only with a release: a `v*` tag pushed on
-  `main` runs `.github/workflows/release.yml`, which builds and publishes
-  it.
+- A moved pin reaches users only with a release (the README's "Releasing"
+  section).
 
 ## The API contract
 

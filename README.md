@@ -72,6 +72,24 @@ To use the locally-built provider, run `make install` and configure a
 
 [devo]: https://developer.hashicorp.com/terraform/cli/config/config-file#development-overrides-for-provider-developers
 
+## Releasing
+
+Any member of the devs team releases `main`, with nobody to approve, from the
+[release workflow][rel] or with:
+
+```bash
+gh workflow run release.yml --repo Mergifyio/terraform-provider-mergify --ref main -f version=0.8.0
+```
+
+The version is the next patch, minor or major of the latest one. The workflow tags `main` as
+`v0.8.0`, then builds, signs and publishes the release. The Terraform registry lists it as soon as
+it is published.
+
+A tag never moves. When the `release` job fails, re-run the failed jobs: they release the same
+commit. A fix that has to merge first ships as the next version.
+
+[rel]: https://github.com/Mergifyio/terraform-provider-mergify/actions/workflows/release.yml
+
 ## License
 
 Mozilla Public License 2.0. See [LICENSE](LICENSE).
