@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,15 +26,19 @@ import (
 )
 
 // fakeTrustPoliciesAPI mimics the OIDC trust policy routes of the Mergify API
-// for one organization: the policies API, and the deprecated routes, which
-// show a policy only while their shape holds it.
+// for one organization: the policies API, the list of repositories, and the
+// deprecated routes the releases up to 0.7.0 call, which show a policy only
+// while their shape holds it.
 type fakeTrustPoliciesAPI struct {
 	mu    sync.Mutex
 	owner string
 	// The organization's repositories Mergify's GitHub App can access, by
-	// id.
+	// id, and those of them archived, which the list leaves out.
 	repositories map[int64]string
-	maxPolicies  int
+	archived     map[int64]bool
+	// Whether the key lacks Repositories at Read, which the list takes.
+	listRefused bool
+	maxPolicies int
 	// Whether the caller is an organization admin signed in as themselves,
 	// rather than an application key.
 	admin    bool
@@ -50,10 +55,32 @@ type fakeTrustPolicyWrite struct {
 	body    map[string]json.RawMessage
 }
 
+// legacyTrustPolicy is an OIDC trust policy as the deprecated
+// `/ci/{owner}/oidc/trust-policies` routes shape it.
+type legacyTrustPolicy struct {
+	ID           string                  `json:"id,omitempty"`
+	Name         string                  `json:"name"`
+	Provider     string                  `json:"provider"`
+	Repositories legacyRepositories      `json:"repositories"`
+	Conditions   GitHubActionsConditions `json:"conditions"`
+	Permissions  map[string]string       `json:"permissions"`
+}
+
+type legacyRepositories struct {
+	Mode         string   `json:"mode"`
+	IDs          []int64  `json:"ids,omitempty"`
+	Visibilities []string `json:"visibilities,omitempty"`
+}
+
+// fakeRepositoriesPerPage is the size of a page of the fake's list of
+// repositories, small for a list of several pages.
+const fakeRepositoriesPerPage = 2
+
 func newFakeTrustPoliciesAPI(t *testing.T) (*fakeTrustPoliciesAPI, *httptest.Server) {
 	api := &fakeTrustPoliciesAPI{
 		owner:        "acme",
-		repositories: map[int64]string{1001: "engine", 1002: "docs", 1003: "workflows"},
+		repositories: map[int64]string{1001: "engine", 1002: "docs", 1003: "workflows", 1004: "api", 1005: "web"},
+		archived:     map[int64]bool{},
 		maxPolicies:  100,
 		policies:     map[string]*OIDCPolicy{},
 	}
@@ -102,6 +129,58 @@ func (a *fakeTrustPoliciesAPI) repository(name string) (int64, string, bool) {
 		}
 	}
 	return 0, "", false
+}
+
+// renameIn renames the repository from to as each policy names it: a policy
+// keeps a repository through a rename.
+func (a *fakeTrustPoliciesAPI) renameIn(from, to string) {
+	for _, p := range a.policies {
+		for _, names := range [][]string{p.Target.Repositories.Include, p.Target.Repositories.Exclude} {
+			for i, name := range names {
+				if strings.EqualFold(name, from) {
+					names[i] = to
+				}
+			}
+		}
+	}
+}
+
+// rename renames the repository of id on GitHub.
+func (a *fakeTrustPoliciesAPI) rename(id int64, name string) {
+	a.renameIn(a.repositories[id], name)
+	a.repositories[id] = name
+}
+
+// remove deletes the repository of id: a policy naming it shows it gone.
+func (a *fakeTrustPoliciesAPI) remove(id int64) {
+	a.renameIn(a.repositories[id], goneRepository(id))
+	delete(a.repositories, id)
+}
+
+// listRepositories answers a page of the list of repositories, by name, the
+// archived ones left out.
+func (a *fakeTrustPoliciesAPI) listRepositories(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("per_page") != "100" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"detail": "per_page: want the largest page, 100"})
+		return
+	}
+	if a.listRefused {
+		writeAPIError(w, http.StatusForbidden, "APPLICATION_KEY_REFUSED", "The application key lacks Repositories: Read.")
+		return
+	}
+	var listed []listedRepository
+	for id, name := range a.repositories {
+		if !a.archived[id] {
+			listed = append(listed, listedRepository{ID: id, Name: name, EnabledProducts: []string{}})
+		}
+	}
+	slices.SortFunc(listed, func(x, y listedRepository) int { return strings.Compare(x.Name, y.Name) })
+	start, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
+	end := min(start+fakeRepositoriesPerPage, len(listed))
+	if end < len(listed) {
+		w.Header().Set("Link", fmt.Sprintf(`<https://elsewhere.example/v1/orgs/%s/repositories?cursor=%d&per_page=100>; rel="next"`, a.owner, end))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repositories": listed[start:end]})
 }
 
 func isGlob(pattern string) bool {
@@ -158,7 +237,7 @@ func everyBranch(branches PolicySelection) bool {
 
 // legacy is the policy as the deprecated routes show it, false when their
 // shape cannot hold it.
-func (a *fakeTrustPoliciesAPI) legacy(policy *OIDCPolicy) (*TrustPolicy, bool) {
+func (a *fakeTrustPoliciesAPI) legacy(policy *OIDCPolicy) (*legacyTrustPolicy, bool) {
 	repositories := policy.Target.Repositories
 	if policy.Enforcement != "active" || !everyBranch(policy.Target.Branches) {
 		return nil, false
@@ -166,7 +245,10 @@ func (a *fakeTrustPoliciesAPI) legacy(policy *OIDCPolicy) (*TrustPolicy, bool) {
 	ids := func(names []string) ([]int64, bool) {
 		var out []int64
 		for _, name := range names {
-			id, _, ok := a.repository(name)
+			id, ok := goneID(name)
+			if !ok {
+				id, _, ok = a.repository(name)
+			}
 			if !ok {
 				return nil, false
 			}
@@ -174,29 +256,29 @@ func (a *fakeTrustPoliciesAPI) legacy(policy *OIDCPolicy) (*TrustPolicy, bool) {
 		}
 		return out, true
 	}
-	var shown TrustPolicyRepositories
+	var shown legacyRepositories
 	switch {
 	case repositories.Visibilities != nil:
 		if repositories.Mode != "all" || len(repositories.Exclude) > 0 {
 			return nil, false
 		}
-		shown = TrustPolicyRepositories{Mode: "visibility", Visibilities: repositories.Visibilities}
+		shown = legacyRepositories{Mode: "visibility", Visibilities: repositories.Visibilities}
 	case repositories.Mode == "all" && len(repositories.Exclude) == 0:
-		shown = TrustPolicyRepositories{Mode: "all"}
+		shown = legacyRepositories{Mode: "all"}
 	case repositories.Mode == "all":
 		excluded, ok := ids(repositories.Exclude)
 		if !ok {
 			return nil, false
 		}
-		shown = TrustPolicyRepositories{Mode: "all_except", IDs: excluded}
+		shown = legacyRepositories{Mode: "all_except", IDs: excluded}
 	default:
 		included, ok := ids(repositories.Include)
 		if !ok || len(repositories.Exclude) > 0 {
 			return nil, false
 		}
-		shown = TrustPolicyRepositories{Mode: "only", IDs: included}
+		shown = legacyRepositories{Mode: "only", IDs: included}
 	}
-	return &TrustPolicy{
+	return &legacyTrustPolicy{
 		ID:           policy.ID,
 		Name:         policy.Name,
 		Provider:     policy.Settings.Provider,
@@ -208,7 +290,7 @@ func (a *fakeTrustPoliciesAPI) legacy(policy *OIDCPolicy) (*TrustPolicy, bool) {
 
 // fromLegacy is the policy a write to the deprecated routes makes, or why
 // they refuse it.
-func (a *fakeTrustPoliciesAPI) fromLegacy(w http.ResponseWriter, policy TrustPolicy) (*OIDCPolicy, bool) {
+func (a *fakeTrustPoliciesAPI) fromLegacy(w http.ResponseWriter, policy legacyTrustPolicy) (*OIDCPolicy, bool) {
 	repositories := policy.Repositories
 	if !slices.Contains(repositoriesModes, repositories.Mode) ||
 		(repositories.Mode == "only" || repositories.Mode == "all_except") != (len(repositories.IDs) > 0) ||
@@ -281,7 +363,17 @@ func (a *fakeTrustPoliciesAPI) validate(w http.ResponseWriter, stored, policy *O
 			return unprocessable(problem)
 		}
 	}
+	// A repository shown gone is taken back by the policy holding it alone.
+	held := map[string]bool{}
+	if stored != nil {
+		for _, name := range slices.Concat(stored.Target.Repositories.Include, stored.Target.Repositories.Exclude) {
+			held[name] = true
+		}
+	}
 	lookup := func(name string) (string, bool) {
+		if _, gone := goneID(name); gone {
+			return name, held[name]
+		}
 		_, spelling, ok := a.repository(name)
 		return spelling, ok
 	}
@@ -363,7 +455,7 @@ func (a *fakeTrustPoliciesAPI) write(w http.ResponseWriter, stored, policy *OIDC
 // decodeLegacy reads the body of a write to the deprecated routes as the
 // policy it makes, or answers why it cannot.
 func (a *fakeTrustPoliciesAPI) decodeLegacy(w http.ResponseWriter, r *http.Request) (*OIDCPolicy, bool) {
-	var policy TrustPolicy
+	var policy legacyTrustPolicy
 	if !a.decode(w, r, &policy, "name", "provider", "repositories", "conditions", "permissions") {
 		return nil, false
 	}
@@ -390,6 +482,10 @@ func (a *fakeTrustPoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if r.Method == http.MethodGet && r.URL.Path == "/orgs/"+a.owner+"/repositories" {
+		a.listRepositories(w, r)
+		return
+	}
 	var legacy bool
 	switch {
 	case len(parts) >= 4 && parts[0] == "ci" && parts[1] == a.owner && parts[2] == "oidc" && parts[3] == "trust-policies":
@@ -448,6 +544,12 @@ func (a *fakeTrustPoliciesAPI) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			patched = &OIDCPolicy{}
 			*patched = *stored
 			patched.Settings.Permissions = nil
+			// Decoded into, the lists would be the stored ones.
+			repositories := &patched.Target.Repositories
+			repositories.Include, repositories.Exclude = slices.Clone(repositories.Include), slices.Clone(repositories.Exclude)
+			repositories.Visibilities = slices.Clone(repositories.Visibilities)
+			branches := &patched.Target.Branches
+			branches.Include, branches.Exclude = slices.Clone(branches.Include), slices.Clone(branches.Exclude)
 			if !a.decode(w, r, patched, "name", "enforcement", "target", "settings") {
 				return
 			}
@@ -774,8 +876,19 @@ const trustPolicyByIDs = `
   }
 `
 
-// The deprecated `repositories` keeps writing through the deprecated routes,
-// and a configuration moves off it to `target` with no change planned.
+// checkIncludes checks the repositories the one policy includes.
+func checkIncludes(api *fakeTrustPoliciesAPI, names ...string) resource.TestCheckFunc {
+	return checkOnlyTrustPolicy(api, func(p *OIDCPolicy) error {
+		if repositories := p.Target.Repositories; repositories.Mode != "only" || !sameElements(repositories.Include, names) {
+			return fmt.Errorf("repositories: got %+v, want only %v", repositories, names)
+		}
+		return nil
+	})
+}
+
+// The deprecated `repositories` writes through the policies API, each id as
+// its repository's name, and a configuration moves off it to `target` with
+// no change planned.
 func TestOIDCTrustPolicyDeprecatedRepositories(t *testing.T) {
 	api, srv := newFakeTrustPoliciesAPI(t)
 	name := trustPolicyResource
@@ -789,13 +902,10 @@ func TestOIDCTrustPolicyDeprecatedRepositories(t *testing.T) {
 					resource.TestCheckResourceAttr(name, "repositories.mode", "only"),
 					resource.TestCheckTypeSetElemAttr(name, "repositories.ids.*", "1001"),
 					resource.TestCheckResourceAttr(name, "enforcement", "active"),
-					checkLastWrite(api, "POST /ci/acme/oidc/trust-policies", nil),
-					checkOnlyTrustPolicy(api, func(p *OIDCPolicy) error {
-						if repositories := p.Target.Repositories; repositories.Mode != "only" || !slices.Equal(repositories.Include, []string{"engine"}) {
-							return fmt.Errorf("repositories: got %+v", repositories)
-						}
-						return nil
-					}),
+					resource.TestCheckResourceAttr(name, "target.repositories.include.0", "engine"),
+					resource.TestCheckResourceAttr(name, "target.branches.mode", "all"),
+					checkLastWrite(api, "POST /orgs/acme/oidc/policies", nil),
+					checkIncludes(api, "engine"),
 				),
 			},
 			{
@@ -807,11 +917,39 @@ func TestOIDCTrustPolicyDeprecatedRepositories(t *testing.T) {
 				),
 			},
 			{
+				// Renamed, the repository keeps its id.
+				PreConfig: func() { api.set(func() { api.rename(1001, "core") }) },
+				Config:    trustPolicyConfig(srv, trustPolicyByIDs),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				// A repository added outside Terraform shows in the plan, which
+				// takes it out again.
+				PreConfig: func() {
+					api.set(func() {
+						p, _ := api.only()
+						p.Target.Repositories.Include = append(p.Target.Repositories.Include, "docs")
+					})
+				},
+				Config: trustPolicyConfig(srv, trustPolicyByIDs),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate)},
+				},
+				Check: checkIncludes(api, "core"),
+			},
+			{
+				// Every page of the list is read.
+				Config: trustPolicyConfig(srv, strings.Replace(trustPolicyByIDs, `[1001]`, `[1001, 1003, 1005]`, 1)),
+				Check:  checkIncludes(api, "core", "workflows", "web"),
+			},
+			{
 				Config: trustPolicyConfig(srv, strings.Replace(trustPolicyByIDs, `mode = "only"`, `mode = "all_except"`, 1)),
 				Check: resource.ComposeTestCheckFunc(
-					checkLastWrite(api, "PATCH /ci/acme/oidc/trust-policies/[-0-9a-f]+", nil),
+					checkLastWrite(api, "PATCH /orgs/acme/oidc/policies/[-0-9a-f]+", nil),
 					checkOnlyTrustPolicy(api, func(p *OIDCPolicy) error {
-						if repositories := p.Target.Repositories; repositories.Mode != "all" || !slices.Equal(repositories.Exclude, []string{"engine"}) {
+						if repositories := p.Target.Repositories; repositories.Mode != "all" || !slices.Equal(repositories.Exclude, []string{"core"}) {
 							return fmt.Errorf("repositories: got %+v", repositories)
 						}
 						return nil
@@ -825,7 +963,7 @@ func TestOIDCTrustPolicyDeprecatedRepositories(t *testing.T) {
   target = {
     repositories = {
       mode    = "all"
-      exclude = ["engine"]
+      exclude = ["core"]
     }
   }
   github_actions = {
@@ -844,7 +982,7 @@ func TestOIDCTrustPolicyDeprecatedRepositories(t *testing.T) {
   target = {
     repositories = {
       mode    = "only"
-      include = ["engine"]
+      include = ["core"]
     }
     branches = {
       mode    = "only"
@@ -861,10 +999,113 @@ func TestOIDCTrustPolicyDeprecatedRepositories(t *testing.T) {
 				),
 			},
 			{
-				// Back on `repositories`, the policy holds a branch it cannot
-				// write.
-				Config:      trustPolicyConfig(srv, trustPolicyByIDs),
-				ExpectError: regexp.MustCompile(`(?s)Trust policy beyond the deprecated repositories.*Replace the deprecated\s+` + "`repositories`"),
+				// Back on `repositories`, the policy is written on every base
+				// branch again.
+				Config: trustPolicyConfig(srv, trustPolicyByIDs),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "repositories.ids.#", "1"),
+					resource.TestCheckResourceAttr(name, "target.branches.mode", "all"),
+					checkIncludes(api, "core"),
+					checkOnlyTrustPolicy(api, func(p *OIDCPolicy) error {
+						if !everyBranch(p.Target.Branches) {
+							return fmt.Errorf("branches: got %+v, want every one", p.Target.Branches)
+						}
+						return nil
+					}),
+				),
+			},
+		},
+	})
+}
+
+// A repository the list of repositories leaves out: an archived one keeps the
+// state, and is refused once written, a deleted one is written back as the
+// policy shows it.
+func TestOIDCTrustPolicyDeprecatedRepositoriesLeftOutOfTheList(t *testing.T) {
+	api, srv := newFakeTrustPoliciesAPI(t)
+	byIDs := strings.Replace(trustPolicyByIDs, `[1001]`, `[1001, 1002]`, 1)
+	changed := strings.Replace(byIDs, `["push"]`, `["push", "merge_group"]`, 1)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		CheckDestroy:             checkNoTrustPolicy(api),
+		Steps: []resource.TestStep{
+			{
+				Config: trustPolicyConfig(srv, byIDs),
+				Check:  checkIncludes(api, "engine", "docs"),
+			},
+			{
+				// Archived, the repository's id cannot be read: the state
+				// keeps it.
+				PreConfig: func() { api.set(func() { api.archived[1002] = true }) },
+				Config:    trustPolicyConfig(srv, byIDs),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				// The rest changed outside Terraform still shows in the plan.
+				PreConfig: func() {
+					api.set(func() {
+						p, _ := api.only()
+						p.Target.Repositories.Include = []string{"api", "docs"}
+					})
+				},
+				Config:             trustPolicyConfig(srv, byIDs),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				// Written, the archived repository is refused.
+				PreConfig: func() {
+					api.set(func() {
+						p, _ := api.only()
+						p.Target.Repositories.Include = []string{"engine", "docs"}
+					})
+				},
+				Config:      trustPolicyConfig(srv, changed),
+				ExpectError: regexp.MustCompile("(?s)Unknown repository in trust policy.*#1002.*move to\\s+`target`"),
+			},
+			{
+				// Deleted, the policy shows it gone, and takes it back.
+				PreConfig: func() {
+					api.set(func() {
+						delete(api.archived, 1002)
+						api.remove(1002)
+					})
+				},
+				Config: trustPolicyConfig(srv, changed),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(trustPolicyResource, "repositories.ids.#", "2"),
+					resource.TestCheckResourceAttr(trustPolicyResource, "github_actions.events.#", "2"),
+					checkLastWrite(api, "PATCH /orgs/acme/oidc/policies/[-0-9a-f]+", nil),
+					checkIncludes(api, "engine", "#1002"),
+				),
+			},
+		},
+	})
+}
+
+// A key that cannot read the list of repositories still plans a policy on
+// `repositories`, and its write says what the key lacks.
+func TestOIDCTrustPolicyDeprecatedRepositoriesListRefused(t *testing.T) {
+	api, srv := newFakeTrustPoliciesAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		CheckDestroy:             checkNoTrustPolicy(api),
+		Steps: []resource.TestStep{
+			{
+				Config: trustPolicyConfig(srv, trustPolicyByIDs),
+			},
+			{
+				PreConfig: func() { api.set(func() { api.listRefused = true }) },
+				Config:    trustPolicyConfig(srv, trustPolicyByIDs),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				Config:      trustPolicyConfig(srv, strings.Replace(trustPolicyByIDs, `[1001]`, `[1001, 1002]`, 1)),
+				ExpectError: regexp.MustCompile(`(?s)Mergify API error reading the repositories of acme.*lacks Repositories: Read.*takes\s+Repositories\s+at\s+Read`),
 			},
 		},
 	})
@@ -890,13 +1131,6 @@ func TestOIDCTrustPolicyDefaultRepositoriesInState(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(trustPolicyResource, plancheck.ResourceActionNoop)},
 				},
-				// Every repository is read without the deprecated routes.
-				Check: checkTrustPolicies(api, func() error {
-					if slices.ContainsFunc(api.requests, func(r string) bool { return strings.HasPrefix(r, "GET /ci/") }) {
-						return fmt.Errorf("read through the deprecated routes: %v", api.requests)
-					}
-					return nil
-				}),
 			},
 		},
 	})
@@ -908,8 +1142,8 @@ var v060 = map[string]resource.ExternalProvider{
 	"mergify": {Source: "Mergifyio/mergify", VersionConstraint: "0.6.0"},
 }
 
-// A state 0.6.0 wrote, with `repositories` set or defaulted, plans no
-// change.
+// A state 0.6.0 wrote, with `repositories` set or defaulted, through the
+// deprecated routes, plans no change.
 func TestOIDCTrustPolicyUpgrade(t *testing.T) {
 	api, srv := newFakeTrustPoliciesAPI(t)
 	config := trustPolicyConfig(srv, trustPolicyDefaults) + `
@@ -1066,6 +1300,15 @@ func TestOIDCTrustPolicyRefusals(t *testing.T) {
   github_actions = {}
 `,
 			want: `Unknown repository in trust policy.*999`,
+		},
+		{
+			name: "too many repository ids",
+			config: `
+  name           = "CI"
+  repositories   = { mode = "only", ids = range(1, 102) }
+  github_actions = {}
+`,
+			want: "Too many repository ids.*at most 100",
 		},
 		{
 			name: "grant by an application key",
