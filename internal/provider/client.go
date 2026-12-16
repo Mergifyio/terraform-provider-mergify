@@ -261,26 +261,30 @@ func (c *Client) send(ctx context.Context, method, path string, body, out any) (
 	return resp.Header, nil
 }
 
-type repositoriesPage struct {
-	// A pointer, to tell an answer without the list from an empty page.
-	Repositories *[]struct {
-		Name            string   `json:"name"`
-		EnabledProducts []string `json:"enabled_products"`
-	} `json:"repositories"`
+// listedRepository is a repository of an organization's list of
+// repositories.
+type listedRepository struct {
+	Name            string   `json:"name"`
+	EnabledProducts []string `json:"enabled_products"`
 }
 
-// GetRepositoryProducts reads the repository's products from the
-// organization's list of repositories: found is false when the list leaves it
-// out, Mergify not knowing it or it being archived. Not from the repository's
-// own route, which refuses an application key a repository it does not know.
-func (c *Client) GetRepositoryProducts(ctx context.Context, owner, repository string) (products []string, found bool, err error) {
+type repositoriesPage struct {
+	// A pointer, to tell an answer without the list from an empty page.
+	Repositories *[]listedRepository `json:"repositories"`
+}
+
+// walkRepositories calls visit with each repository of the organization's
+// list, by name, until it returns true or the list ends. The list leaves out
+// the repositories Mergify does not know, and the archived ones. A list the
+// walk cannot follow to its end fails it.
+func (c *Client) walkRepositories(ctx context.Context, owner string, visit func(listedRepository) bool) error {
 	path := "/orgs/" + url.PathEscape(owner) + "/repositories"
 	query := url.Values{"per_page": {"100"}}
 	for {
 		var page repositoriesPage
 		header, err := c.send(ctx, http.MethodGet, path+"?"+query.Encode(), nil, &page)
 		if IsNotFound(err) {
-			return nil, false, fmt.Errorf(
+			return fmt.Errorf(
 				"%w: Mergify does not list the repositories of %s. Either Mergify is not installed on %s, or this Mergify server "+
 					"is older than this release of terraform-provider-mergify: upgrade Mergify, or use a release of the provider "+
 					"that works with it (https://docs.mergify.com/enterprise/compatibility)",
@@ -288,28 +292,45 @@ func (c *Client) GetRepositoryProducts(ctx context.Context, owner, repository st
 			)
 		}
 		if err != nil {
-			return nil, false, err
+			return err
 		}
 		if page.Repositories == nil {
-			return nil, false, fmt.Errorf("GET %s: Mergify's answer holds no list of repositories", path)
+			return fmt.Errorf("GET %s: Mergify's answer holds no list of repositories", path)
 		}
 		for _, r := range *page.Repositories {
-			if strings.EqualFold(r.Name, repository) {
-				return r.EnabledProducts, true, nil
+			if visit(r) {
+				return nil
 			}
 		}
 		cursor, err := nextCursor(header)
 		if err != nil {
-			return nil, false, fmt.Errorf("GET %s: %w", path, err)
+			return fmt.Errorf("GET %s: %w", path, err)
 		}
 		if cursor == "" {
-			return nil, false, nil
+			return nil
 		}
 		if cursor == query.Get("cursor") {
-			return nil, false, fmt.Errorf("GET %s: the next page Mergify links to is the page it answered", path)
+			return fmt.Errorf("GET %s: the next page Mergify links to is the page it answered", path)
 		}
 		query.Set("cursor", cursor)
 	}
+}
+
+// GetRepositoryProducts reads the repository's products from the
+// organization's list of repositories: found is false when the list leaves it
+// out. Not from the repository's own route, which refuses an application key
+// a repository it does not know.
+func (c *Client) GetRepositoryProducts(ctx context.Context, owner, repository string) (products []string, found bool, err error) {
+	err = c.walkRepositories(ctx, owner, func(r listedRepository) bool {
+		if strings.EqualFold(r.Name, repository) {
+			products, found = r.EnabledProducts, true
+		}
+		return found
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return products, found, nil
 }
 
 // nextCursor is the cursor of the answer's `next` link (RFC 8288), "" when it
