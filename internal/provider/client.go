@@ -264,6 +264,7 @@ func (c *Client) send(ctx context.Context, method, path string, body, out any) (
 // listedRepository is a repository of an organization's list of
 // repositories.
 type listedRepository struct {
+	ID              int64    `json:"id"`
 	Name            string   `json:"name"`
 	EnabledProducts []string `json:"enabled_products"`
 }
@@ -715,15 +716,6 @@ func (l *TrustPolicyLine[T]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// TrustPolicyRepositories is the repositories whose jobs a trust policy
-// matches: IDs for the `only` and `all_except` modes, Visibilities for the
-// `visibility` mode.
-type TrustPolicyRepositories struct {
-	Mode         string   `json:"mode"`
-	IDs          []int64  `json:"ids,omitempty"`
-	Visibilities []string `json:"visibilities,omitempty"`
-}
-
 // TrustPolicyWorkflow is a workflow file of the job's own repository, or,
 // with a RepositoryID, a reusable workflow the job runs.
 type TrustPolicyWorkflow struct {
@@ -738,53 +730,6 @@ type GitHubActionsConditions struct {
 	Events       TrustPolicyLine[string]              `json:"events"`
 	Workflows    TrustPolicyLine[TrustPolicyWorkflow] `json:"workflows"`
 	Environments TrustPolicyLine[string]              `json:"environments"`
-}
-
-// TrustPolicy is an OIDC trust policy as the deprecated
-// `/ci/{owner}/oidc/trust-policies` routes shape it, which hold only an
-// active policy, on every base branch, of the repositories named by id, of a
-// visibility, or all of them. The deprecated `repositories` attribute of
-// `mergify_oidc_trust_policy` writes through them until Mergify removes them.
-type TrustPolicy struct {
-	ID           string                  `json:"id,omitempty"`
-	Name         string                  `json:"name"`
-	Provider     string                  `json:"provider"`
-	Repositories TrustPolicyRepositories `json:"repositories"`
-	Conditions   GitHubActionsConditions `json:"conditions"`
-	Permissions  map[string]string       `json:"permissions"`
-}
-
-func trustPoliciesPath(owner, policyID string) string {
-	path := "/ci/" + url.PathEscape(owner) + "/oidc/trust-policies"
-	if policyID != "" {
-		path += "/" + url.PathEscape(policyID)
-	}
-	return path
-}
-
-func (c *Client) CreateTrustPolicy(ctx context.Context, owner string, policy TrustPolicy) (*TrustPolicy, error) {
-	var resp TrustPolicy
-	if err := c.do(ctx, http.MethodPost, trustPoliciesPath(owner, ""), policy, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
-func (c *Client) GetTrustPolicy(ctx context.Context, owner, policyID string) (*TrustPolicy, error) {
-	var resp TrustPolicy
-	if err := c.do(ctx, http.MethodGet, trustPoliciesPath(owner, policyID), nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
-// UpdateTrustPolicy sets every field of the policy to policy's.
-func (c *Client) UpdateTrustPolicy(ctx context.Context, owner, policyID string, policy TrustPolicy) (*TrustPolicy, error) {
-	var resp TrustPolicy
-	if err := c.do(ctx, http.MethodPatch, trustPoliciesPath(owner, policyID), policy, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
 }
 
 // OIDCPolicyRepositories is what an OIDC trust policy's target selects of

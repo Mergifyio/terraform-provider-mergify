@@ -27,7 +27,10 @@ token from then on.
 ## Application key permissions
 
 The application key needs OIDC Trust Policies at Read & write
-(`oidc_trust_policies: write` in the [API Reference][api-reference]).
+(`oidc_trust_policies: write` in the [API Reference][api-reference]),
+and Repositories at Read (`repositories: read`) for a policy whose
+deprecated `repositories` names ids, which the provider reads from the
+organization's list of repositories.
 
 An application key writes, changes and deletes only the policies that
 grant CI Reporting alone, which is what `permissions` defaults to. A
@@ -184,9 +187,12 @@ Optional:
 ### Nested Schema for `repositories`
 
 Deprecated: use `target`. `repositories` writes only an active policy,
-on every base branch, through API routes Mergify serves until
-2028-06-30, and cannot be set beside `target` or with a disabled
-`enforcement`.
+on every base branch, and cannot be set beside `target` or with a
+disabled `enforcement`. The provider writes each id as the name of its
+repository in the organization's list of repositories, which the policy
+keeps through a rename, at most 100 of them: see [Moving off
+`repositories`](#moving-off-repositories) for the archived ones, which
+the list leaves out.
 
 Required:
 
@@ -247,9 +253,18 @@ that, the apply fails with `Too many trust policies`.
 
 ## Moving off `repositories`
 
-`repositories` keeps working as it did, marked deprecated, until
-Mergify stops serving its API routes on 2028-06-30. `target` replaces
-it, naming the repositories rather than their ids:
+`repositories` keeps working, marked deprecated. The provider writes it
+as the `target` below, reading the name of each id from the
+organization's list of repositories, and reads it back the same way.
+That list leaves out the archived repositories: a policy naming one
+keeps `repositories` as the state holds it, with a warning on each plan,
+and a change to the policy fails with `Unknown repository in trust
+policy` while `repositories` still names it. A repository deleted,
+transferred, or that Mergify's GitHub App no longer reaches, the policy
+shows as `#` followed by its id, which `repositories` keeps.
+
+`target` replaces it, naming the repositories rather than their ids,
+archived ones included:
 
 | `repositories`                                 | `target.repositories`                             |
 |------------------------------------------------|---------------------------------------------------|
