@@ -1,16 +1,82 @@
 name: release
+run-name: release v${{ inputs.version }}
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release main as, the next patch, minor or major
+        type: string
+        required: true
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
-  goreleaser:
+  tag:
+    timeout-minutes: 5
     runs-on: ubuntu-26.04
+    # Only main deploys to it: a branch's workflow cannot read the App's key.
+    environment: release-tag
+    steps:
+      - name: Mint the release App's token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Tag the version
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # "<version> <commit>" of each release.
+          releases=$(
+            gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" \
+              --jq '.[] | "\(.ref | ltrimstr("refs/tags/v")) \(.object.sha)"' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+ '
+          )
+          if grep -qxF "$VERSION $GITHUB_SHA" <<< "$releases"; then
+            echo "An earlier attempt of this release tagged v$VERSION"
+            exit 0
+          fi
+
+          # A typo would stay: no tag moves, and the registry keeps every version.
+          latest=$(cut -d " " -f 1 <<< "$releases" | sort -V | tail -n 1)
+          IFS=. read -r major minor patch <<< "$latest"
+          next=("$major.$minor.$((patch + 1))" "$major.$((minor + 1)).0" "$((major + 1)).0.0")
+          case "$VERSION" in
+            "${next[0]}" | "${next[1]}" | "${next[2]}") ;;
+            *)
+              echo "::error::Version '$VERSION' does not follow $latest: expected ${next[0]}, ${next[1]} or ${next[2]}"
+              exit 1
+              ;;
+          esac
+
+          # A re-run keeps its commit: an old one would ship as the newest version.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "::error::main moved to $main since this run started: run the release again, not this run"
+            exit 1
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+            -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
+          echo "Tagged $GITHUB_SHA as v$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: tag
+    runs-on: ubuntu-26.04
+    # Not release-tag: third-party code runs here, and the App's key writes to other repositories.
+    environment: release-signing
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -19,19 +85,22 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: 'go.mod'
-          cache: true
+          # On main, the cache would reach the next release and every pull request's CI.
+          cache: false
 
       - name: Import GPG key
         id: import_gpg
         uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb  # v7.1.0
         with:
-          gpg_private_key: ${{ secrets.TERRAFORM_PROVIDER_GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.TERRAFORM_PROVIDER_PASSPHRASE }}
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
 
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
         with:
-          version: latest
+          version: v2.20.6
           args: release --clean
         env:
+          # Fails unless this tag is on the commit checked out.
+          GORELEASER_CURRENT_TAG: v${{ inputs.version }}
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
