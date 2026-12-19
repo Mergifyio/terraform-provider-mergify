@@ -22,7 +22,6 @@ queue_rules:
     queue_conditions:
       - base = main
       - or:
-          - author = mergify-ci-bot
           - author = dependabot[bot]
           - author = renovate[bot]
     merge_method: fast-forward
