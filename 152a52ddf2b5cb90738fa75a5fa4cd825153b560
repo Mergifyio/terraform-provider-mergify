@@ -1,0 +1,6 @@
+Revision history for #76:
+
+rev 2 (content) 2026-12-23 08:36 UTC — Docs: say that a server too old to send `visibility` still finds a private channel by its name. No change to the lookup.
+rev 1 (initial) 2026-12-23 08:36 UTC
+
+<!-- mergify-revision-data: {"schema_version":1,"pull_number":76,"entries":[{"number":1,"change_type":"initial","old_sha":null,"new_sha":"f7d8c80abb92e7cd51ff4bcca177b9b6ad318c90","timestamp_iso":"2026-12-23T08:36:21Z","reason":"","replay_sha":null,"compare_url":null},{"number":2,"change_type":"content","old_sha":"f7d8c80abb92e7cd51ff4bcca177b9b6ad318c90","new_sha":"05f424a1166cf44f9f224a6d168042c0783f2c10","timestamp_iso":"2026-12-23T08:36:21Z","reason":"Docs: say that a server too old to send `visibility` still finds a private channel by its name. No change to the lookup.","replay_sha":null,"compare_url":"https://github.com/Mergifyio/terraform-provider-mergify/compare/f7d8c80abb92e7cd51ff4bcca177b9b6ad318c90...05f424a1166cf44f9f224a6d168042c0783f2c10"}]} -->
