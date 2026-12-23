@@ -60,6 +60,8 @@ type fakeSlackChannel struct {
 	id   string
 	name string
 	team string
+	// The API hides the name of a private channel.
+	private bool
 	// When Mergify can no longer post to the channel, e.g. "webhook_gone".
 	disabledReason string
 	configs        map[string]map[string]*fakeSlackConfig // product -> id -> configuration
@@ -72,6 +74,9 @@ type fakeSlackAPI struct {
 	repos    []string // GitHub casing
 	channels []*fakeSlackChannel
 	nextID   int
+	// Answers as a server older than `slack_channel_visibility`, which shows
+	// every name.
+	withoutVisibility bool
 }
 
 func newFakeSlackAPI(t *testing.T) (*fakeSlackAPI, *httptest.Server) {
@@ -84,6 +89,8 @@ func newFakeSlackAPI(t *testing.T) (*fakeSlackAPI, *httptest.Server) {
 			{id: "chan-dup-1", name: "#dup", team: "Acme"},
 			{id: "chan-dup-2", name: "#dup", team: "Partner"},
 			{id: "chan-alerts-old", name: "#alerts", team: "Acme", disabledReason: "webhook_gone"},
+			{id: "9c1e07aa-secret", name: "#secret", team: "Acme", private: true},
+			{id: "5b2d11ff-secret", name: "#secret", team: "Partner", private: true, disabledReason: "webhook_gone"},
 		},
 	}
 	for _, ch := range api.channels {
@@ -303,6 +310,13 @@ func (a *fakeSlackAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		channels := []map[string]any{}
 		for _, ch := range a.channels {
 			out := map[string]any{"id": ch.id, "slack_channel": ch.name, "slack_team_name": ch.team, "disabled_at": nil, "disabled_reason": nil}
+			if !a.withoutVisibility {
+				out["slack_channel_visibility"] = "public"
+				if ch.private {
+					out["slack_channel_visibility"] = "private"
+					out["slack_channel"] = "Private channel " + ch.id[:8]
+				}
+			}
 			if ch.disabledReason != "" {
 				out["disabled_at"] = "2026-10-01T00:00:00Z"
 				out["disabled_reason"] = ch.disabledReason
@@ -454,6 +468,8 @@ data "mergify_slack_channel" "by_workspace" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("data.mergify_slack_channel.with_hash", "id", "chan-alerts"),
 					resource.TestCheckResourceAttr("data.mergify_slack_channel.without_hash", "id", "chan-alerts"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.with_hash", "name", "#alerts"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.with_hash", "visibility", "public"),
 					resource.TestCheckNoResourceAttr("data.mergify_slack_channel.with_hash", "disabled_at"),
 					resource.TestCheckResourceAttr("data.mergify_slack_channel.by_workspace", "id", "chan-dup-2"),
 				),
@@ -465,7 +481,7 @@ data "mergify_slack_channel" "ambiguous" {
   name  = "dup"
 }
 `,
-				ExpectError: regexp.MustCompile(`Several Slack channels match`),
+				ExpectError: regexp.MustCompile(`(?s)Several Slack channels match.*\n\W*chan-dup-1 in workspace "Acme"\n\W*chan-dup-2 in workspace "Partner"`),
 			},
 			{
 				Config: providerConfig(srv) + `
@@ -475,6 +491,149 @@ data "mergify_slack_channel" "missing" {
 }
 `,
 				ExpectError: regexp.MustCompile(`Slack channel not found`),
+			},
+		},
+	})
+}
+
+func TestSlackChannelDataSourceByID(t *testing.T) {
+	api, srv := newFakeSlackAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		CheckDestroy:             checkConfigCount(api, 0),
+		Steps: []resource.TestStep{
+			{
+				// An ID known only on apply is not refused by the validation.
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "private" {
+  owner = "acme"
+  id    = "9C1E07AA-secret"
+}
+data "mergify_slack_channel" "public" {
+  owner = "acme"
+  id    = "chan-dup-2"
+}
+data "mergify_slack_channel" "disabled" {
+  owner = "acme"
+  id    = "chan-alerts-old"
+}
+resource "terraform_data" "id" {
+  input = "chan-ci"
+}
+data "mergify_slack_channel" "known_on_apply" {
+  owner = "acme"
+  id    = terraform_data.id.output
+}
+resource "mergify_slack_test_quarantine_notification" "tq" {
+  owner      = "acme"
+  channel_id = data.mergify_slack_channel.private.id
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.private", "id", "9C1E07AA-secret"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.private", "name", "Private channel 9c1e07aa"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.private", "visibility", "private"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.public", "name", "#dup"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.public", "visibility", "public"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.disabled", "disabled_reason", "webhook_gone"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.known_on_apply", "name", "#ci"),
+					checkFakeConfig(api, "9c1e07aa-secret", "test_quarantine_notification", map[string][]string{}),
+				),
+			},
+			{
+				// The 8 characters the dashboard shows are not the whole ID.
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "truncated" {
+  owner = "acme"
+  id    = "9c1e07aa"
+}
+`,
+				ExpectError: regexp.MustCompile(`(?s)No Slack channel with the ID "9c1e07aa" is connected to acme.*\n\W*9c1e07aa-secret in workspace "Acme"`),
+			},
+		},
+	})
+}
+
+func TestSlackChannelDataSourceSetsOneOfIDAndName(t *testing.T) {
+	_, srv := newFakeSlackAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "both" {
+  owner = "acme"
+  id    = "chan-ci"
+  name  = "ci"
+}
+`,
+				ExpectError: regexp.MustCompile("Set exactly one of `id` and `name`"),
+			},
+			{
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "neither" {
+  owner = "acme"
+}
+`,
+				ExpectError: regexp.MustCompile("Set exactly one of `id` and `name`"),
+			},
+		},
+	})
+}
+
+func TestSlackChannelDataSourceNamingAPrivateChannel(t *testing.T) {
+	_, srv := newFakeSlackAPI(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "secret" {
+  owner = "acme"
+  name  = "#secret"
+}
+`,
+				ExpectError: regexp.MustCompile("(?s)No Slack channel named \"#secret\" is connected to acme.*set `id`.*" +
+					`\n\W*9c1e07aa-secret in workspace "Acme"\n\W*5b2d11ff-secret in workspace "Partner", disabled\n`),
+			},
+		},
+	})
+}
+
+func TestSlackChannelDataSourceWithoutVisibility(t *testing.T) {
+	api, srv := newFakeSlackAPI(t)
+	api.withoutVisibility = true
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories(),
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "by_name" {
+  owner = "acme"
+  name  = "secret"
+}
+data "mergify_slack_channel" "by_id" {
+  owner = "acme"
+  id    = "9c1e07aa-secret"
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.by_name", "id", "9c1e07aa-secret"),
+					resource.TestCheckNoResourceAttr("data.mergify_slack_channel.by_name", "visibility"),
+					resource.TestCheckResourceAttr("data.mergify_slack_channel.by_id", "name", "#secret"),
+					resource.TestCheckNoResourceAttr("data.mergify_slack_channel.by_id", "visibility"),
+				),
+			},
+			{
+				// Such a server names private channels, so the error says
+				// nothing of them.
+				Config: providerConfig(srv) + `
+data "mergify_slack_channel" "missing" {
+  owner = "acme"
+  name  = "nope"
+}
+`,
+				ExpectError: regexp.MustCompile(`Connect\s+it\s+from\s+the\s+Mergify\s+dashboard\s+first\.\s*$`),
 			},
 		},
 	})
