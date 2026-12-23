@@ -1,0 +1,1 @@
+Docs: say that a server too old to send `visibility` still finds a private channel by its name. No change to the lookup.
