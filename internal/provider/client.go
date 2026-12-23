@@ -397,8 +397,11 @@ func (c *Client) SetDefaultProducts(ctx context.Context, owner string, products 
 }
 
 type SlackChannel struct {
-	ID             string  `json:"id"`
-	SlackChannel   string  `json:"slack_channel"`
+	ID           string `json:"id"`
+	SlackChannel string `json:"slack_channel"`
+	// `public` or `private`; nil from a server older than the field, which
+	// serves the pinned API version all the same.
+	Visibility     *string `json:"slack_channel_visibility"`
 	SlackTeamName  *string `json:"slack_team_name"`
 	DisabledAt     *string `json:"disabled_at"`
 	DisabledReason *string `json:"disabled_reason"`
